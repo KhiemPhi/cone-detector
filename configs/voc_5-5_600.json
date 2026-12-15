@@ -1,0 +1,36 @@
+{
+    "prefix": "fixed600",
+    "dataset": "voc2007",
+    "data_path": "data/VOCdevkit/VOC2007",
+    "split": "5-5",
+    "seed": [
+        0
+    ],
+    "epochs": 24,
+    "epochs_later": 24,
+    "min_iterations": 1500,
+    "batch_size": 4,
+    "lr": 0.02,
+    "num_workers": 8,
+    "train_sizes": [
+        600
+    ],
+    "train_max_size": 1000,
+    "test_size": 600,
+    "test_max_size": 1000,
+    "test_amp": true,
+    "pseudo_labels": true,
+    "pseudo_label_threshold": 0.9,
+    "cone_replay": true,
+    "rays": 12,
+    "replay_samples": 256,
+    "replay_weight": 1.0,
+    "focus": true,
+    "projection": true,
+    "projection_energy": 0.9,
+    "feature_hold": true,
+    "hold_weight": 1.0,
+    "hold_proposals": 64,
+    "decorrelation": 0.2,
+    "class_memory": true
+}
