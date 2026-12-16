@@ -1,0 +1,22 @@
+{
+    "prefix": "memory_projection",
+    "dataset": "lab1-robot",
+    "data_path": "data/lab1-robot",
+    "split": "runs",
+    "seed": [
+        0
+    ],
+    "init": "yolo26n.pt",
+    "epochs": 30,
+    "batch_size": 16,
+    "image_size": 640,
+    "num_workers": 4,
+    "method": "end_to_end",
+    "pseudo_label_threshold": 0.9,
+    "projection": true,
+    "projection_energy": 0.9,
+    "cone_replay": false,
+    "replay_rays": 12,
+    "replay_samples": 256,
+    "replay_weight": 1.0
+}

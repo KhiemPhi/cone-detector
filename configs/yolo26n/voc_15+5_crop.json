@@ -1,0 +1,19 @@
+{
+    "prefix": "crop_classifier",
+    "dataset": "voc2007",
+    "data_path": "data/yolo_protocols/voc_15+5",
+    "split": "15+5",
+    "seed": [
+        0
+    ],
+    "init": "yolo26n-cls.pt",
+    "epochs": 100,
+    "batch_size": 64,
+    "image_size": 640,
+    "num_workers": 4,
+    "method": "crop_classifier",
+    "pseudo_label_threshold": 0.5,
+    "encoder": "vit_base_patch16_224.augreg_in21k",
+    "crop_padding": 0.1,
+    "rays": 8
+}

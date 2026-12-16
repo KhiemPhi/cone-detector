@@ -88,3 +88,34 @@ See [`results/expected.md`](results/expected.md). Final mAP50 on VOC 2007 with c
 | 78.15 | 75.10 | 74.88 | 74.91 | 72.83 | 69.78 | 72.30 | 61.63 |
 
 Training is not bitwise deterministic on the GPU; two runs of 5-5 differed by 0.5 mAP50.
+
+## 6. YOLO26n
+
+A second set of experiments uses YOLO26n, on recorded robot runs (Lab1-Robot), VOC 2007 and CORe50. It has its own entry point,
+`main_yolo.py`, and its code is in `yolo/`. Results, known limits and open work: [`results/yolo26n.md`](results/yolo26n.md).
+
+| `method` in the config | detector | file |
+|---|---|---|
+| `crop_classifier` | class-agnostic YOLO26n; a class memory of means and cones on a frozen ViT names the boxes | `yolo/crop_memory.py` |
+| `end_to_end` | one YOLO26n with pseudo-labels, transported class memory, and optionally projection and cone replay | `yolo/class_memory.py`, `yolo/protection.py` |
+| `plain` | fine-tuning, or joint training with `"split": "joint"` | `yolo/learners.py` |
+
+Lab1-Robot is not public. `data/lab1-robot` (or `--data-path`) is a YOLO dataset directory with files named `run<r>__color_<frame>`. The public
+tasks are written by
+
+```
+python scripts/build_yolo_protocols.py voc data/VOCdevkit/VOC2007
+python scripts/build_yolo_protocols.py core50 data/core50
+```
+
+One experiment, or all of a group:
+
+```
+python main_yolo.py --config configs/yolo26n/robot_blocks_crop.json --seed 0
+bash scripts/run_yolo.sh 0 robot      # or: public
+```
+
+Results go to `logs/yolo26n/<dataset>/<split>/<run>/seed<k>/`, and `python scripts/summarize_yolo.py` prints the finished runs. Detectors are
+always kept. A repeated run uses the detectors it finds there and only evaluates again, so use a new `--prefix` after changing a setting.
+
+The cone replay of `end_to_end` keeps features of single objects and is therefore not exemplar-free, unlike the method above.

@@ -1,0 +1,15 @@
+{
+    "prefix": "finetune",
+    "dataset": "lab1-robot",
+    "data_path": "data/lab1-robot",
+    "split": "blocks",
+    "seed": [
+        0
+    ],
+    "init": "yolo26n.pt",
+    "epochs": 30,
+    "batch_size": 16,
+    "image_size": 640,
+    "num_workers": 4,
+    "method": "plain"
+}

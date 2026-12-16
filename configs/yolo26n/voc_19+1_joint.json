@@ -1,0 +1,15 @@
+{
+    "prefix": "joint_19+1",
+    "dataset": "voc2007",
+    "data_path": "data/yolo_protocols/voc_19+1",
+    "split": "joint",
+    "seed": [
+        0
+    ],
+    "init": "yolo26n-cls.pt",
+    "epochs": 200,
+    "batch_size": 64,
+    "image_size": 640,
+    "num_workers": 4,
+    "method": "plain"
+}

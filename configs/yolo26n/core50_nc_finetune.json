@@ -1,0 +1,15 @@
+{
+    "prefix": "finetune",
+    "dataset": "core50",
+    "data_path": "data/yolo_protocols/core50_nc",
+    "split": "nc",
+    "seed": [
+        0
+    ],
+    "init": "yolo26n-cls.pt",
+    "epochs": 30,
+    "batch_size": 64,
+    "image_size": 640,
+    "num_workers": 4,
+    "method": "plain"
+}

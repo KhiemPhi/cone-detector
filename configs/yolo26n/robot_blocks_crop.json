@@ -1,0 +1,21 @@
+{
+    "prefix": "crop_classifier",
+    "dataset": "lab1-robot",
+    "data_path": "data/lab1-robot",
+    "split": "blocks",
+    "seed": [
+        0,
+        1,
+        2
+    ],
+    "init": "yolo26n.pt",
+    "epochs": 30,
+    "batch_size": 16,
+    "image_size": 640,
+    "num_workers": 4,
+    "method": "crop_classifier",
+    "pseudo_label_threshold": 0.5,
+    "encoder": "vit_base_patch16_224.augreg_in21k",
+    "crop_padding": 0.1,
+    "rays": 8
+}
