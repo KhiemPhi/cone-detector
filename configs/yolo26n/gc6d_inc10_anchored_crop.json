@@ -1,0 +1,25 @@
+{
+    "prefix": "anchored_crop",
+    "dataset": "gc6d",
+    "data_path": "data/yolo_protocols/gc6d_inc10",
+    "split": "inc10",
+    "seed": [
+        0
+    ],
+    "init": "yolo26n-cls.pt",
+    "epochs": 30,
+    "batch_size": 64,
+    "image_size": 640,
+    "num_workers": 4,
+    "method": "anchored_crop",
+    "pseudo_label_threshold": 0.5,
+    "encoder": "vit_base_patch16_224.augreg_in21k",
+    "crop_padding": 0.1,
+    "rays": 8,
+    "adapt_epochs": 5,
+    "adapt_lr": 1e-05,
+    "adapt_batch": 32,
+    "move_weight": 1.0,
+    "cone_weight": 1.0,
+    "anchor_weight": 5.0
+}

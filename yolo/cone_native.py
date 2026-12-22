@@ -89,6 +89,24 @@ class ConeMemory:
         return {k: np.concatenate(v) if v else np.zeros((0, len(classes))) for k, v in out.items()}
 
 
+def known(memory, features, classes, temperature, both=False):
+    """"None of these": in (0, 1], small for a box that is far from every stored class. d2 is the squared distance to the nearest class
+    mean (and ray) in the metric of the readout, e0 = trace(P S) what it is expected to be for a box of the class itself:
+    exp(-max(0, d2 - e0) / (2 T e0)). Uses the cone memory only."""
+    s = memory.spread()
+    S = memory.scatter / sum(memory.counts.values()) / s[:, None] / s
+    P = torch.linalg.inv(.7 * S + .3 * torch.eye(len(S), dtype=S.dtype))
+    e0, out = float((P * S).sum()), []
+    means = torch.stack([memory.means[c] for c in classes]) / s
+    rays = torch.cat([torch.from_numpy(memory.rays[c]) for c in classes]) / s
+    for q in features.split(20000):
+        q = q.double() / s
+        qq = ((q @ P) * q).sum(1)
+        k = lambda v: torch.exp(-((qq[:, None] - 2 * (q @ (v @ P).T - .5 * ((v @ P) * v).sum(1))).min(1).values - e0).clamp(min=0) / (2 * temperature * e0))
+        out.append((k(means) * k(rays) if both else k(means)).numpy())
+    return np.concatenate(out) if out else np.zeros(0)
+
+
 class Boxes(torch.utils.data.Dataset):
     """(image path, (n, 4) relative boxes) -> letterboxed image, boxes in its pixels"""
 
@@ -551,7 +569,7 @@ class ConeNative(Plain):
         super().__init__(args, data)
         self.memory, self.unknown = ConeMemory(), len(data.classes)
         for k, v in dict(cone_weight=1., move_weight=1., memory_images=2000, pseudo_label_threshold=.5, made_per_class=0, made_steps=200,
-                          made_batch=16, made_weight=1., made_share=.3, made_cone=True, view_weight=0., joint_map=False, rebuild_weight=0., sparse=.02, rebuild_first=False, slow=1., ssl_init=None, anchor_weight=0., later_epochs=None, stream=False, stream_updates=6, stream_buffer=256, stream_fps=2.).items():
+                          made_batch=16, made_weight=1., made_share=.3, made_cone=True, view_weight=0., joint_map=False, rebuild_weight=0., sparse=.02, rebuild_first=False, slow=1., ssl_init=None, anchor_weight=0., later_epochs=None, stream=False, stream_updates=6, stream_buffer=256, stream_fps=2., reject=(1., 2., 4.)).items():
             args.setdefault(k, v)
 
     def incremental_train(self):
@@ -650,7 +668,10 @@ class ConeNative(Plain):
         seen, test = self.data.seen(self.t), self.data.test
         found = predict(self.model, test, self.args)
         f = box_features([self.network(self.weights)], [(path, p[:, 1:5]) for (path, _), p in zip(test, found)], self.args['image_size'])[0]
-        out = {k: self.score(name_boxes(found, v, seen)) for k, v in self.memory.probabilities(f, seen).items()}
+        p = self.memory.probabilities(f, seen)
+        out = {k: self.score(name_boxes(found, v, seen)) for k, v in p.items()}
+        for temperature in self.args['reject']:                  # the same readout with "none of these" (see known)
+            out[f'known_T{temperature:g}'] = self.score(name_boxes(found, p['fused'] * known(self.memory, f, seen, temperature)[:, None], seen))
         objects = [np.c_[np.zeros(len(g)), g[:, 1:]] for g in (g[np.isin(g[:, 0], seen)] for g in self.data.ground_truth)]
         out['boxes_only'] = {k: v for k, v in score(found, objects, [[0]]).items() if k != 'mAP50_by_task'}
         return out
