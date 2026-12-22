@@ -1,0 +1,35 @@
+{
+ "prefix": "cone_parts_v7",
+ "dataset": "core50",
+ "data_path": "data/yolo_protocols/core50_inc10",
+ "split": "inc10",
+ "seed": [
+  0
+ ],
+ "init": "yolo26n-cls.pt",
+ "epochs": 30,
+ "batch_size": 16,
+ "image_size": 640,
+ "num_workers": 6,
+ "method": "cone_parts",
+ "pseudo_label_threshold": 0.5,
+ "train": {
+  "optimizer": "AdamW",
+  "lr0": 0.002,
+  "momentum": 0.9,
+  "warmup_bias_lr": 0.0
+ },
+ "made_per_class": 4,
+ "made_steps": 200,
+ "made_batch": 16,
+ "made_weight": 1.0,
+ "made_cone": true,
+ "rebuild_weight": 1.0,
+ "sparse": 0.02,
+ "meaning_weight": 5.0,
+ "jepa_weight": 1.0,
+ "dense_weight": 5.0,
+ "shift": false,
+ "offset_weight": 0.0,
+ "gain": true
+}

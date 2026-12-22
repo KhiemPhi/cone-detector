@@ -1,0 +1,20 @@
+{
+ "python": "~/venvs/mmdet3/bin/python",
+ "script": "baselines/yoloiod_protocol.py",
+ "args": [
+  "--dataset",
+  "core50",
+  "--split",
+  "inc10",
+  "--max-train",
+  "48",
+  "--max-test",
+  "24",
+  "--first-epochs",
+  "2",
+  "--epochs",
+  "2",
+  "--prefix",
+  "tmp_ten_yoloiod"
+ ]
+}

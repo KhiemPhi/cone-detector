@@ -1,0 +1,21 @@
+{
+    "prefix": "finetune_lr002",
+    "dataset": "instrument28",
+    "data_path": "data/yolo_protocols/instrument28_inc7",
+    "split": "inc7",
+    "seed": [
+        0
+    ],
+    "init": "yolo26n-cls.pt",
+    "epochs": 30,
+    "batch_size": 64,
+    "image_size": 640,
+    "num_workers": 4,
+    "method": "plain",
+    "train": {
+        "optimizer": "AdamW",
+        "lr0": 0.002,
+        "momentum": 0.9,
+        "warmup_bias_lr": 0.0
+    }
+}

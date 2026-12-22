@@ -1,0 +1,22 @@
+{
+    "prefix": "finetune_lr002",
+    "dataset": "master",
+    "data_path": "data/yolo_protocols/master_hand-core50-gc6d-instrument28",
+    "split": "hand-core50-gc6d-instrument28",
+    "seed": [
+        0
+    ],
+    "init": "yolo26n-cls.pt",
+    "epochs": 30,
+    "batch_size": 64,
+    "image_size": 640,
+    "num_workers": 4,
+    "method": "plain",
+    "train": {
+        "optimizer": "AdamW",
+        "lr0": 0.002,
+        "momentum": 0.9,
+        "warmup_bias_lr": 0.0
+    },
+    "continue_from": "logs/yolo26n/sequence/hand-core50-gc6d/finetune_lr002/seed0"
+}

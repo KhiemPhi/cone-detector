@@ -1,0 +1,20 @@
+{
+    "prefix": "crop_classifier",
+    "dataset": "master",
+    "data_path": "data/yolo_protocols/master_hand-core50-gc6d-instrument28",
+    "split": "hand-core50-gc6d-instrument28",
+    "seed": [
+        0
+    ],
+    "init": "yolo26n-cls.pt",
+    "epochs": 30,
+    "batch_size": 64,
+    "image_size": 640,
+    "num_workers": 4,
+    "method": "crop_classifier",
+    "pseudo_label_threshold": 0.5,
+    "encoder": "vit_base_patch16_224.augreg_in21k",
+    "crop_padding": 0.1,
+    "rays": 8,
+    "continue_from": "logs/yolo26n/sequence/hand-core50-gc6d/crop_classifier/seed0"
+}

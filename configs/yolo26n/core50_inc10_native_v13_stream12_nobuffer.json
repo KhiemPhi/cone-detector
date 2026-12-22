@@ -1,0 +1,33 @@
+{
+    "prefix": "cone_native_v13_stream12_nobuffer",
+    "dataset": "core50",
+    "data_path": "data/yolo_protocols/core50_inc10",
+    "split": "inc10",
+    "seed": [
+        0
+    ],
+    "init": "yolo26n-cls.pt",
+    "epochs": 30,
+    "batch_size": 32,
+    "image_size": 640,
+    "num_workers": 6,
+    "method": "cone_native",
+    "pseudo_label_threshold": 0.5,
+    "train": {
+        "optimizer": "AdamW",
+        "lr0": 0.002,
+        "momentum": 0.9,
+        "warmup_bias_lr": 0.0
+    },
+    "made_per_class": 4,
+    "made_steps": 200,
+    "made_batch": 16,
+    "made_weight": 1.0,
+    "made_share": 0.3,
+    "joint_map": true,
+    "anchor_weight": 5.0,
+    "stream": true,
+    "later_epochs": 12,
+    "stream_updates": 6,
+    "stream_buffer": 0
+}

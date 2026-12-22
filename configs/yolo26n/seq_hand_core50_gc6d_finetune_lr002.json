@@ -1,0 +1,21 @@
+{
+    "prefix": "finetune_lr002",
+    "dataset": "sequence",
+    "data_path": "data/yolo_protocols/seq_hand_core50_gc6d",
+    "split": "hand-core50-gc6d",
+    "seed": [
+        0
+    ],
+    "init": "yolo26n-cls.pt",
+    "epochs": 30,
+    "batch_size": 64,
+    "image_size": 640,
+    "num_workers": 4,
+    "method": "plain",
+    "train": {
+        "optimizer": "AdamW",
+        "lr0": 0.002,
+        "momentum": 0.9,
+        "warmup_bias_lr": 0.0
+    }
+}

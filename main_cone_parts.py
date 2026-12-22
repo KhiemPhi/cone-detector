@@ -1,0 +1,20 @@
+"""Parts and recipes (yolo/cone_parts.py) on any protocol: python main_cone_parts.py --config configs/yolo26n/<protocol>_parts.json"""
+import os
+
+from main_yolo import load_settings, run
+
+if __name__ == '__main__':
+    settings = load_settings()
+    os.environ['CUDA_VISIBLE_DEVICES'] = str(settings['device'])   # before torch is imported
+    from main_finetune import fix_optimizer
+    fix_optimizer(settings['train'])
+    if os.environ.get('MEMORY_GB'):
+        import torch
+        torch.cuda.set_per_process_memory_fraction(float(os.environ['MEMORY_GB']) * 2**30 / torch.cuda.get_device_properties(0).total_memory)
+    from yolo import learners
+    from yolo.cone_parts import ConeParts
+    from yolo.protocol_scores import step_scores
+    learners.LEARNERS['cone_parts'] = ConeParts
+    learners.Plain.score = lambda self, predictions: step_scores(predictions, self.data, self.t)
+    for s in settings['seed']:
+        run(dict(settings, current_seed=s))

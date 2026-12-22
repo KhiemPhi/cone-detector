@@ -1,0 +1,15 @@
+{
+    "prefix": "joint",
+    "dataset": "gc6d",
+    "data_path": "data/yolo_protocols/gc6d_inc10",
+    "split": "joint",
+    "seed": [
+        0
+    ],
+    "init": "yolo26n-cls.pt",
+    "epochs": 30,
+    "batch_size": 64,
+    "image_size": 640,
+    "num_workers": 4,
+    "method": "plain"
+}

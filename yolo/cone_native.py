@@ -1,0 +1,656 @@
+"""Cone-native continual detector: one YOLO26, nothing frozen, no stored images or features.
+
+Detector   the box head learns one class, "object" (labels of the task and confident boxes of the previous detector).
+Cones      box feature = mean and maximum of a 7 x 7 RoIAlign of the layers LAYERS, concatenated. Per class: mean, count, up to K rays; one pooled scatter.
+Training   cone loss   a box feature (centred, scaled, unit length) must be closer in angle to the rays of its class than to those of every
+                       other class, by a margin. Rays of new classes are trained with the network. Rays of old classes are the stored
+                       ones, carried by the current maps; samples of the old cones are classified as well.
+           movement    the previous detector sees the same images. Per layer a linear map old -> new and one back are trained with the
+                       detector and their errors are part of the loss: features may change, in a way the cones can follow.
+After a task the map is fitted in closed form (previous -> new detector, boxes and random regions of the task's images) and applied to
+all statistics: mean, ray -> A x + b; scatter -> A' S A. Then the classes of the task are written from the new features.
+Made images (made_per_class > 0): before a task, images are optimised until the previous detector gives the strongest rays of each
+           old class as box features (batch-norm statistics as a prior). Nothing is stored: they are made again from the cones each
+           task. They stand in for old images: in training (movement and cone loss with the old class as label) and in the map fit.
+Views (view_weight > 0): identity without labels. The batch is seen a second time, mirrored, at half size and with other colours; the
+           feature of every box (labelled or not) must match its own second view and differ from every other box of the batch.
+Test       boxes of the detector, named by the cones (top 3 classes, score = box score x class probability), as for the crop classifier.
+"""
+import copy
+import logging
+import os
+import re
+import time
+
+import numpy as np
+import torch
+import torch.nn.functional as F
+import torchvision
+from ultralytics import YOLO
+from ultralytics.models.yolo.detect import DetectionTrainer
+from ultralytics.nn.tasks import DetectionModel
+
+from yolo.crop_memory import name_boxes, weighted_rays
+from yolo.data import write_dataset
+from yolo.detector import letterbox, predict, train_detector
+from yolo.evaluation import box_iou, score
+from yolo.learners import Plain, finished
+
+LAYERS, K = (4, 6, 8), 8      # not the SPPF layer 9: its cones could not be moved (CORe50: classes of task 1 fell to 12 % after three moves)
+POINTS, SAMPLES, SCALE, MARGIN = 1024, 256, 20., .1
+REBUILD_PARTS = (64, 64, 128)
+SLOW_LAYERS = 11                # the backbone of YOLO26: layers 0 to 10
+
+
+class ConeMemory:
+    def __init__(self, k=K):
+        self.k, self.means, self.counts, self.rays, self.weights, self.scatter = k, {}, {}, {}, {}, 0.
+
+    def write(self, features, labels):
+        x = features.double()
+        for c in np.unique(labels).tolist():
+            z = x[torch.from_numpy(labels == c)]
+            mean, n = z.mean(0), len(z)
+            rays, weight = weighted_rays(z.numpy(), np.ones(n), self.k)
+            self.scatter = self.scatter + (z - mean).T @ (z - mean)
+            if c in self.means:
+                m0, n0 = self.means[c], self.counts[c]
+                self.scatter += n0 * n / (n0 + n) * torch.outer(mean - m0, mean - m0)
+                mean, n = (n0 * m0 + n * mean) / (n0 + n), n0 + n
+                rays, weight = weighted_rays(np.r_[self.rays[c], rays], np.r_[self.weights[c], weight], self.k)
+            self.means[c], self.counts[c], self.rays[c], self.weights[c] = mean, n, rays, weight
+
+    def move(self, A, b):
+        """x -> x A + b for everything stored"""
+        self.means = {c: m @ A + b for c, m in self.means.items()}
+        self.rays = {c: r @ A.numpy() + b.numpy() for c, r in self.rays.items()}
+        self.scatter = A.T @ self.scatter @ A
+
+    def spread(self):
+        """per-channel within-class deviation, floored"""
+        s = (self.scatter.diagonal() / sum(self.counts.values())).clamp(min=0).sqrt()
+        return s.clamp(min=.05 * float(s.median()) + 1e-9)
+
+    def probabilities(self, features, classes):
+        """{readout: (n, classes)}: shrunk LDA on the means, on the nearest ray, and both"""
+        s = self.spread()
+        S = self.scatter / sum(self.counts.values()) / s[:, None] / s
+        P = torch.linalg.inv(.7 * S + .3 * torch.eye(len(S), dtype=S.dtype))
+        means = torch.stack([self.means[c] for c in classes]) / s
+        rays = [torch.from_numpy(self.rays[c]) / s for c in classes]
+        z = lambda v: (v - v.mean(1, keepdim=True)) / (v.std(1, keepdim=True, correction=0) + 1e-9)
+        out = dict(mean=[], cones=[], fused=[])
+        for q in features.split(20000):
+            q = q.double() / s
+            d = lambda m: q @ (m @ P).T - .5 * ((m @ P) * m).sum(1)
+            mean, cones = d(means), torch.stack([d(r).max(1).values for r in rays], 1)
+            for k, v in (('mean', mean), ('cones', cones), ('fused', z(mean) + z(cones))):
+                out[k].append(torch.softmax(v, 1).numpy())
+        return {k: np.concatenate(v) if v else np.zeros((0, len(classes))) for k, v in out.items()}
+
+
+class Boxes(torch.utils.data.Dataset):
+    """(image path, (n, 4) relative boxes) -> letterboxed image, boxes in its pixels"""
+
+    def __init__(self, items, size):
+        self.items, self.size = items, size
+
+    def __len__(self):
+        return len(self.items)
+
+    def __getitem__(self, i):
+        torch.set_num_threads(1)
+        x, (w, h, px, py) = letterbox(self.items[i][0], self.size)
+        b = torch.as_tensor(np.asarray(self.items[i][1], np.float32)).reshape(-1, 4)
+        return x, b * torch.tensor([w, h, w, h]) + torch.tensor([px, py, px, py])
+
+
+@torch.no_grad()
+def box_features(nets, items, size, workers=6):
+    """per network the (boxes, D) features of all boxes, in order"""
+    store, out, hooks = {}, [[] for _ in nets], []
+    for n, net in enumerate(nets):
+        hooks += [net.model[i].register_forward_hook(lambda _, a, o, n=n, i=i: store.__setitem__((n, i), o)) for i in LAYERS]
+    for x, b in torch.utils.data.DataLoader(Boxes(items, size), 1, num_workers=workers, collate_fn=lambda v: v[0]):
+        if not len(b):
+            continue
+        x, b = x[None].cuda(), b.cuda()
+        for n, net in enumerate(nets):
+            net(x)
+            out[n].append(torch.cat([pooled(store[n, i], [b], store[n, i].shape[3] / x.shape[3]) for i in LAYERS], 1).cpu())
+    [h.remove() for h in hooks]
+    return [torch.cat(v) if v else torch.zeros(0, 0) for v in out]
+
+
+def pooled(maps, boxes, scale):
+    """[mean | max] over a 7 x 7 RoIAlign"""
+    r = torchvision.ops.roi_align(maps.float(), boxes, 7, scale, 2, True)
+    return torch.cat([r.mean((2, 3)), r.amax((2, 3))], 1)
+
+
+def linear(u, v, weight=None):
+    """ridge map u -> v (x -> x A + b) on standardised channels; weight: one per row"""
+    q = (torch.ones(len(u), dtype=u.dtype) if weight is None else weight.to(u.dtype))[:, None]
+    q = q / q.sum()
+    mu, mv = (q * u).sum(0), (q * v).sum(0)
+    s = (q * (u - mu) ** 2).sum(0).sqrt().clamp(min=1e-6)
+    a = (u - mu) / s
+    W = torch.linalg.solve((q * a).T @ a + .01 * torch.eye(u.shape[1], dtype=u.dtype), (q * a).T @ (v - mv))
+    A = W / s[:, None]
+    return A, mv - mu @ A
+
+
+MADE_SIZE, MADE_BOX = 384, (.2, .2, .8, .8)
+
+
+def tensor_features(net, x, boxes, grad=False):
+    """x (n, 3, h, w), boxes (n, k, 4) in pixels -> (n k, D)"""
+    store = {}
+    hooks = [net.model[i].register_forward_hook(lambda _, a, o, i=i: store.__setitem__(i, o)) for i in LAYERS]
+    with torch.set_grad_enabled(grad):
+        net(x)
+        rois = torch.cat([torch.arange(len(x), device=x.device).repeat_interleave(boxes.shape[1])[:, None].float(), boxes.flatten(0, 1)], 1)
+        f = torch.cat([pooled(store[i], rois, store[i].shape[3] / x.shape[3]) for i in LAYERS], 1)
+    [h.remove() for h in hooks]
+    return f
+
+
+def make_images(net, memory, per_class, steps):
+    """images whose central box has the strongest rays of each class as features under `net`: (n, 3, S, S) uint8 on the cpu, classes (n,)"""
+    targets, classes = [], []
+    for c in sorted(memory.means):
+        k = np.argsort(-memory.weights[c])[:per_class]
+        targets.append(torch.from_numpy(memory.rays[c][k]))
+        classes += [c] * len(k)
+    targets, s, stats = torch.cat(targets).float().cuda(), memory.spread().float().cuda(), []
+    hooks = [m.register_forward_hook(lambda m, a, o: stats.append((a[0].float().mean((0, 2, 3)) - m.running_mean).norm() + (a[0].float().var((0, 2, 3)) - m.running_var).norm()) if a[0].requires_grad else None)
+             for m in net.modules() if isinstance(m, torch.nn.BatchNorm2d)]
+    box, out, fits = torch.tensor(MADE_BOX, device='cuda') * MADE_SIZE, [], []
+    torch.cuda.empty_cache()
+    for t in targets.split(32):
+        w = torch.zeros(len(t), 3, MADE_SIZE, MADE_SIZE, device='cuda').normal_(0, .5).requires_grad_(True)
+        opt = torch.optim.Adam([w], .05)
+        for _ in range(steps):
+            stats.clear()
+            dx, dy = np.random.randint(-16, 17, 2).tolist()
+            x = torch.roll(torch.sigmoid(w), (dy, dx), (2, 3))
+            f = tensor_features(net, x, (box + torch.tensor([dx, dy, dx, dy], device='cuda'))[None, None].expand(len(x), 1, 4), True)
+            fit = ((f - t) / s).pow(2).mean()
+            tv = (x[:, :, 1:] - x[:, :, :-1]).abs().mean() + (x[:, :, :, 1:] - x[:, :, :, :-1]).abs().mean()
+            loss = fit + .05 * torch.stack(stats).mean() + .5 * tv
+            opt.zero_grad(), loss.backward(), opt.step()
+        out.append((torch.sigmoid(w.detach()) * 255).round().byte().cpu())
+        fits.append(float(F.cosine_similarity(f.detach() / s, t / s).mean()))
+    [h.remove() for h in hooks]
+    stats.clear()
+    logging.info(f'{len(targets)} images made from the cones of {len(memory.means)} classes; cosine of their features to the rays {np.mean(fits):.3f}')
+    return torch.cat(out), torch.tensor(classes)
+
+
+class ConeLoss:
+    """the detection loss on class-agnostic labels plus the cone and movement terms; called by the model after its forward pass"""
+
+    def __init__(self, model, base, previous, memory, n_classes, args, made=None):
+        self.base, self.nc, self.args, self.new, self.old, self.log, self.ready = base, n_classes, args, {}, {}, [], False
+        self.model, self.made = model, made
+        self.memory = memory if memory is not None and memory.means else None
+        self.teacher = YOLO(previous).model.float().cuda().eval().requires_grad_(False) if previous else None
+        self.first, self.start = {}, None
+        if args['anchor_weight']:                                 # the backbone before any detector training: what it saw must stay readable
+            self.start = DetectionModel(os.path.basename(args['init']).replace('-cls.pt', '.yaml'), nc=1, verbose=False)
+            self.start.load(torch.load(args['init'], map_location='cpu', weights_only=False))
+            if args['ssl_init']:
+                self.start.load_state_dict({k: v for k, v in torch.load(args['ssl_init'], map_location='cpu')['model'].items() if int(k.split('.')[1]) <= LAYERS[-1]}, strict=False)
+            self.start = self.start.float().cuda().eval().requires_grad_(False)
+            for i in LAYERS:
+                self.start.model[i].register_forward_hook(lambda _, a, o, i=i: self.first.__setitem__(i, o))
+        for i in LAYERS:
+            model.model[i].register_forward_hook(lambda _, a, o, i=i: self.new.__setitem__(i, o))
+            if self.teacher:
+                self.teacher.model[i].register_forward_hook(lambda _, a, o, i=i: self.old.__setitem__(i, o))
+
+    def update(self):
+        self.base.update()
+
+    def build(self):
+        self.dims = [self.new[i].shape[1] for i in LAYERS]
+        D = 2 * sum(self.dims)
+        self.rays = torch.nn.Parameter(.01 * torch.randn(self.nc, K, D, device='cuda'))
+        self.seen, self.center, self.scale = torch.zeros(self.nc, dtype=torch.bool, device='cuda'), None, None
+        self.project = torch.nn.Linear(D, 128).cuda()
+        params = [self.rays] + list(self.project.parameters())
+        self.rebuilding = bool(self.args['rebuild_weight']) and not (self.teacher and self.args['rebuild_first'])
+        if self.rebuilding:                                       # a side task: every cell of a box is a sparse positive mix of a few shared directions
+            self.part_rays = [torch.nn.Parameter(.1 * torch.randn(p, d, device='cuda')) for p, d in zip(REBUILD_PARTS, self.dims)]
+            self.part_thr = [torch.nn.Parameter(torch.full((p,), .1, device='cuda')) for p in REBUILD_PARTS]
+            self.part_frame = [None] * len(self.dims)
+            params += self.part_rays + self.part_thr
+        if self.start is not None:
+            self.readers = [torch.nn.Linear(d, d).cuda() for d in self.dims]
+            for m in self.readers:
+                torch.nn.init.eye_(m.weight), torch.nn.init.zeros_(m.bias)
+                params += list(m.parameters())
+        if self.teacher:
+            self.maps, self.back = ([torch.nn.Linear(d, d).cuda() for d in self.dims] for _ in range(2))
+            for m in self.maps + self.back:
+                torch.nn.init.eye_(m.weight), torch.nn.init.zeros_(m.bias)
+                params += list(m.parameters())
+        if self.memory:
+            m = self.memory
+            self.q = sorted(m.means)
+            self.qt = torch.tensor(self.q, device='cuda')
+            self.old_points = torch.stack([torch.from_numpy(m.rays[c])[torch.arange(K) % len(m.rays[c])] for c in self.q]).float().cuda()
+            self.old_weights = [m.weights[c] / m.weights[c].sum() for c in self.q]
+            val, vec = torch.linalg.eigh(m.scatter / sum(m.counts.values()))
+            self.root = (vec * val.clamp(min=0).sqrt()).T.float().cuda()
+            self.seen[self.qt] = True
+        self.optimizer, self.ready = torch.optim.AdamW(params, 1e-3, weight_decay=0.), True
+
+    def rebuild(self, rois, width):
+        out = 0.
+        for i, l in enumerate(LAYERS):
+            g = torchvision.ops.roi_align(self.new[l].float(), rois, 7, self.new[l].shape[3] / width, 2, True)
+            x = g.permute(0, 2, 3, 1).reshape(-1, g.shape[1])
+            x = x[torch.randint(len(x), (4096,), device='cuda')]
+            with torch.no_grad():
+                centre, scale = x.mean(0), x.std(0).clamp(min=1e-4) * x.shape[1] ** .5
+                if self.part_frame[i] is None:
+                    self.part_frame[i] = [centre, scale]
+                    self.part_rays[i].copy_(((x - centre) / scale)[torch.randint(len(x), (len(self.part_rays[i]),), device='cuda')])
+                self.part_frame[i] = [.99 * self.part_frame[i][0] + .01 * centre, .99 * self.part_frame[i][1] + .01 * scale]
+            z = (x - self.part_frame[i][0]) / self.part_frame[i][1]
+            R = F.normalize(self.part_rays[i], dim=1)
+            a = F.relu(F.normalize(z, dim=1) @ R.T - self.part_thr[i]) * z.norm(dim=1, keepdim=True)
+            out = out + ((a @ R - z).pow(2).sum(1).mean() / z.pow(2).sum(1).mean().clamp(min=1e-6) + self.args['sparse'] * a.sum(1).mean() / z.norm(dim=1).mean().clamp(min=1e-6)) / len(LAYERS)
+        return out
+
+    def carried(self, x):
+        """features of the previous detector -> where the current maps put them"""
+        return torch.cat([m(v) for m, v in zip([m for m in self.maps for _ in range(2)], x.split([d for d in self.dims for _ in range(2)], 1))], 1)
+
+    def cones(self, fresh, y):
+        z, q = fresh[:0], []
+        with torch.no_grad():
+            if self.memory:
+                q = np.random.randint(len(self.q), size=SAMPLES)
+                at = [np.random.choice(len(self.old_weights[v]), p=self.old_weights[v]) % K for v in q]
+                z = self.carried(self.old_points[torch.from_numpy(q).cuda(), torch.tensor(at, device='cuda')] + torch.randn(SAMPLES, len(self.root), device='cuda') @ self.root)
+                points = self.carried(self.old_points.flatten(0, 1)).view(len(self.q), K, -1)
+            both = torch.cat([fresh.detach(), z])
+            center, scale = (fresh.detach().mean(0) + z.mean(0)) / 2 if len(z) else fresh.detach().mean(0), both.std(0)
+            if self.center is None:
+                self.center, self.scale = center, scale
+            self.center, self.scale = .99 * self.center + .01 * center, .99 * self.scale + .01 * scale
+            floor = .05 * float(self.scale.median()) + 1e-6
+            self.seen[y] = True
+        unit = lambda v: F.normalize((v - self.center) / self.scale.clamp(min=floor), dim=-1)
+        R = F.normalize(self.rays, dim=2)
+        if self.memory:
+            R = R.index_copy(0, self.qt, unit(points))
+        t = torch.cat([y, self.qt[torch.from_numpy(q).cuda()]]) if len(z) else y
+        cos = torch.einsum('nd,ckd->nck', unit(torch.cat([fresh, z])), R)
+        s = (torch.softmax(10 * cos, 2) * cos).sum(2) - MARGIN * F.one_hot(t, self.nc)
+        return F.cross_entropy((SCALE * s).masked_fill(~self.seen, -1e4), t)
+
+    def __call__(self, preds, batch):
+        loss, items = self.base(preds, dict(batch, cls=torch.zeros_like(batch['cls'])))
+        if not torch.is_grad_enabled():
+            return loss, items
+        img = batch['img']
+        if self.teacher:
+            with torch.no_grad():
+                self.teacher(img)
+        if self.start is not None:
+            with torch.no_grad():
+                x = img.float()
+                for m in self.start.model[:LAYERS[-1] + 1]:
+                    x = m(x)
+        if not self.ready:
+            self.build()
+        zero = torch.zeros((), device='cuda')
+        forth = back = cone = rebuilt = anchor = zero
+        with torch.autocast('cuda', enabled=False):
+            b, j, cls = batch['bboxes'].cuda().float(), batch['batch_idx'].cuda().long().view(-1), batch['cls'].cuda().long().view(-1)
+            def movement(p, at, share):
+                nonlocal forth, back
+                p = p.clamp(0, .9999)
+                for i, forward, backward in zip(LAYERS, self.maps, self.back):
+                    h, w = self.new[i].shape[2:]
+                    r, c = (p[:, 1] * h).long(), (p[:, 0] * w).long()
+                    n, o = self.new[i][at, :, r, c].float(), self.old[i][at, :, r, c].float()
+                    forth = forth + share * ((forward(o) - n).pow(2).mean(0) / n.detach().var(0).clamp(min=1e-4)).mean() / len(LAYERS)
+                    back = back + share * ((backward(n) - o).pow(2).mean(0) / o.var(0).clamp(min=1e-4)).mean() / len(LAYERS)
+
+            if self.start is not None:                                # a linear reader of the present features gives back those of the start
+                p, at = torch.rand(2 * POINTS, 2, device='cuda').clamp(0, .9999), torch.randint(len(img), (2 * POINTS,), device='cuda')
+                if len(b):
+                    k = torch.randint(len(b), (POINTS,), device='cuda')
+                    p[:POINTS], at[:POINTS] = (b[k, :2] + (torch.rand(POINTS, 2, device='cuda') - .5) * b[k, 2:]).clamp(0, .9999), j[k]
+                for i, reader in zip(LAYERS, self.readers):
+                    h, w = self.new[i].shape[2:]
+                    r, c = (p[:, 1] * h).long(), (p[:, 0] * w).long()
+                    n, o = self.new[i][at, :, r, c].float(), self.first[i][at, :, r, c].float()
+                    anchor = anchor + ((reader(n) - o).pow(2).mean(0) / o.var(0).clamp(min=1e-4)).mean() / len(LAYERS)
+            if self.teacher:
+                p, at = torch.rand(POINTS, 2, device='cuda'), torch.randint(len(img), (POINTS,), device='cuda')
+                if len(b):                                            # half of the points inside boxes
+                    k = torch.randint(len(b), (POINTS,), device='cuda')
+                    p, at = torch.cat([b[k, :2] + (torch.rand(POINTS, 2, device='cuda') - .5) * b[k, 2:], p]), torch.cat([j[k], at])
+                movement(p, at, 1.)
+            first = None
+            if self.args['view_weight'] and len(b) > 3 and self.center is not None:
+                kv = torch.randperm(len(b), device='cuda')[:SAMPLES]
+                bv, jv = torch.cat([b[kv, :2] - b[kv, 2:] / 2, b[kv, :2] + b[kv, 2:] / 2], 1), j[kv]
+                first = torch.cat([pooled(self.new[i], torch.cat([jv[:, None].float(), bv * img.shape[3]], 1), self.new[i].shape[3] / img.shape[3]) for i in LAYERS], 1)
+            k = (cls < self.nc).nonzero()[:, 0]                       # boxes with a class; pseudo-labels have none
+            fresh, y = None, cls[:0]
+            if len(k) > 1:
+                k = k[torch.randperm(len(k), device='cuda')[:SAMPLES]]
+                xy = torch.cat([b[k, :2] - b[k, 2:] / 2, b[k, :2] + b[k, 2:] / 2], 1) * img.shape[3]
+                fresh, y = torch.cat([pooled(self.new[i], torch.cat([j[k, None].float(), xy], 1), self.new[i].shape[3] / img.shape[3]) for i in LAYERS], 1), cls[k]
+                if self.rebuilding:
+                    rebuilt = self.rebuild(torch.cat([j[k, None].float(), xy], 1), img.shape[3])
+        if self.made is not None and self.teacher and fresh is not None:   # images made from the old cones: a second pass of both detectors
+            n = self.args['made_batch']
+            k = torch.randint(len(self.made[0]), (n,))
+            dx, dy = np.random.randint(-32, 33, 2).tolist()
+            x = torch.roll(self.made[0][k].cuda().float() / 255, (dy, dx), (2, 3))
+            if np.random.rand() < .5:
+                x, dx = x.flip(3), -dx
+            with torch.no_grad():
+                self.teacher(x)
+            bn = [m for m in self.model.modules() if isinstance(m, torch.nn.BatchNorm2d)]
+            for m in bn:                                              # running statistics, and no update of them by made images
+                m.training = False
+            self.model(x)
+            for m in bn:
+                m.training = True
+            with torch.autocast('cuda', enabled=False):
+                box = torch.tensor(MADE_BOX, device='cuda') * MADE_SIZE + torch.tensor([dx, dy, dx, dy], device='cuda')
+                rois = torch.cat([torch.arange(n, device='cuda')[:, None].float(), box[None].expand(n, 4)], 1)
+                if self.args['made_cone']:                            # the made images as examples of their old class in the cone loss
+                    fresh = torch.cat([fresh, torch.cat([pooled(self.new[i], rois, self.new[i].shape[3] / MADE_SIZE) for i in LAYERS], 1)])
+                    y = torch.cat([y, self.made[1][k].cuda()])
+                at = torch.randint(n, (POINTS // 2,), device='cuda')
+                inside = (box[None, :2] + torch.rand(POINTS // 2, 2, device='cuda') * (box[2:] - box[:2])) / MADE_SIZE
+                movement(torch.where(torch.rand(POINTS // 2, 1, device='cuda') < .5, inside, torch.rand(POINTS // 2, 2, device='cuda')), at, self.args['made_weight'])
+        view = zero
+        if first is not None:                                         # the second view: mirrored, half size, other colours
+            x = F.interpolate(img.float(), scale_factor=.5, mode='bilinear', align_corners=False).flip(3)
+            x = (x * (.6 + .8 * torch.rand(len(x), 1, 1, 1, device='cuda')) * (.8 + .4 * torch.rand(len(x), 3, 1, 1, device='cuda'))).clamp(0, 1)
+            bn = [m for m in self.model.modules() if isinstance(m, torch.nn.BatchNorm2d)]
+            for m in bn:
+                m.training = False
+            self.model(x)
+            for m in bn:
+                m.training = True
+            with torch.autocast('cuda', enabled=False):
+                mirrored = torch.stack([1 - bv[:, 2], bv[:, 1], 1 - bv[:, 0], bv[:, 3]], 1) * x.shape[3]
+                second = torch.cat([pooled(self.new[i], torch.cat([jv[:, None].float(), mirrored], 1), self.new[i].shape[3] / x.shape[3]) for i in LAYERS], 1)
+                floor = .05 * float(self.scale.median()) + 1e-6
+                code = lambda v: F.normalize(self.project((v - self.center) / self.scale.clamp(min=floor)), dim=1)
+                logits, target = code(first) @ code(second).T / .1, torch.arange(len(first), device='cuda')
+                view = (F.cross_entropy(logits, target) + F.cross_entropy(logits.T, target)) / 2
+        with torch.autocast('cuda', enabled=False):
+            if fresh is not None:
+                cone = self.cones(fresh, y)
+            extra = self.args['move_weight'] * (forth + back) + self.args['cone_weight'] * cone + self.args['view_weight'] * view + self.args['rebuild_weight'] * rebuilt + self.args['anchor_weight'] * anchor
+        self.log.append([float(loss.sum()) / len(img), float(forth), float(back), float(cone), float(view) + float(rebuilt) + float(anchor)])
+        return loss.sum() + extra * len(img), items
+
+
+def record_key(name):
+    """order of recording: session, object, frame for CORe50 (..._C_<session>_<object>_<frame>.png); the name itself otherwise"""
+    m = re.search(r'C_(\d+)_(\d+)_(\d+)\.', os.path.basename(name))
+    return (0, *map(int, m.groups()), '') if m else (1, 0, 0, 0, os.path.basename(name))
+
+
+def stream_plan(n, chunk, updates, buffer, seed):
+    """Frames 0..n-1 arrive `chunk` at a time, in order; after each arrival `updates` steps are made.
+    A step sees the frames that just arrived and as many drawn from a buffer of at most `buffer` earlier frames of the task (kept by
+    reservoir sampling: every frame so far is in it with the same chance). Without a buffer the arrived frames are seen twice.
+    Returns the steps [(new frames, buffer frames)] and the buffer at the end. Nothing that has not arrived is ever used."""
+    rng, kept, steps = np.random.default_rng(seed), [], []
+    for a in range(0, n, chunk):
+        new = list(range(a, min(a + chunk, n)))
+        for _ in range(updates):
+            steps.append((new, [int(i) for i in rng.choice(kept, len(new))] if kept else []))
+        for i in new:                                             # the arrived frames enter the buffer after their steps
+            if len(kept) < buffer:
+                kept.append(i)
+            elif buffer and rng.random() < buffer / (i + 1):
+                kept[rng.integers(buffer)] = i
+    return steps, sorted(kept)
+
+
+class Stream(torch.utils.data.Dataset):
+    """the training set of ultralytics, read by the keys of StreamSampler: (image, the 3 other images of its mosaic or None)"""
+
+    def __init__(self, base, hyp):
+        self.base, self.plain = base, copy.copy(base)
+        self.plain.close_mosaic(copy.copy(hyp))                   # the transforms ultralytics uses once mosaic is off
+        self.mix = next(t for t in base.transforms.transforms if hasattr(t, 'get_indexes'))
+
+    def __getattr__(self, k):
+        return getattr(self.__dict__['base'], k)
+
+    def __len__(self):
+        return len(self.base)
+
+    def __getitem__(self, key):
+        i, others = key
+        if others is None:                                        # a frame that just arrived: as it is (flip, colour, scale)
+            return self.plain[i]
+        self.mix.get_indexes = lambda: list(others)            # a buffer frame: mosaic with other buffer frames
+        return self.base[i]
+
+    def close_mosaic(self, hyp):
+        pass
+
+
+class StreamSampler:
+    def __init__(self, order, steps, epochs, seed):
+        self.order, self.steps, self.n, self.seed = order, steps, len(steps) // epochs, seed
+
+    def __len__(self):
+        return self.n
+
+    def __iter__(self):
+        rng, o = np.random.default_rng(self.seed), self.order
+        for new, old in self.steps:
+            if old:
+                yield [(o[i], None) for i in new] + [(o[i], [o[j] for j in rng.choice(old, 3)]) for i in old]
+            else:
+                yield [(o[i], None) for i in new + new]
+
+
+def cone_trainer(previous, memory, n_classes, args, made=None):
+    class Trainer(DetectionTrainer):
+        def get_model(self, cfg=None, weights=None, verbose=True):
+            model = DetectionModel(cfg, nc=1, ch=self.data['channels'], verbose=False)
+            if weights:
+                model.load(weights)
+            if not previous and args['ssl_init']:                 # the backbone as the label-free stage left it (yolo/cone_ssl.py)
+                state = {k: v for k, v in torch.load(args['ssl_init'], map_location='cpu')['model'].items() if int(k.split('.')[1]) <= LAYERS[-1]}
+                missing = model.load_state_dict(state, strict=False)
+                logging.info(f'backbone of the label-free stage loaded: {len(state)} tensors from {args["ssl_init"]}')
+            return model
+
+        def set_model_attributes(self):
+            super().set_model_attributes()
+            self.model.nc, self.model.names = 1, {0: 'object'}
+
+        def get_dataloader(self, dataset_path, batch_size=16, rank=0, mode='train'):
+            if mode != 'train' or not args['stream']:
+                return super().get_dataloader(dataset_path, batch_size, rank, mode)
+            from ultralytics.data.build import InfiniteDataLoader, seed_worker
+            base = self.build_dataset(dataset_path, mode, batch_size)
+            order = sorted(range(len(base)), key=lambda i: record_key(base.im_files[i]))
+            steps, _ = stream_plan(len(order), batch_size // 2, args['stream_updates'], args['stream_buffer'], args['current_seed'])
+            self.args.close_mosaic = 0                            # the loader is never restarted: the stream goes on over the epochs
+            logging.info(f'  stream: {len(order)} frames in the order of recording, {batch_size // 2} arrive at a time, {args["stream_updates"]} steps each, buffer {args["stream_buffer"]}: {len(steps)} steps')
+            loader = InfiniteDataLoader(Stream(base, self.args), batch_sampler=StreamSampler(order, steps, self.epochs, args['current_seed']), num_workers=self.args.workers,
+                                      prefetch_factor=2 if self.args.workers else None, pin_memory=torch.cuda.is_available(), collate_fn=base.collate_fn, worker_init_fn=seed_worker)
+            object.__setattr__(loader, 'batch_size', batch_size)   # the trainer reads it; a loader with its own batches has none
+            arrive = [(new[-1] + 1) / args['stream_fps'] for new, _ in steps]   # second of the recording at which a step's newest frame exists
+            clock = [time.time()]
+            self.add_callback('on_train_batch_end', lambda t: clock.append(time.time()))
+
+            def report(t):
+                # as if the camera were live: a step cannot start before its frames exist, and steps run one after another
+                took, at, late = np.diff(clock)[:len(arrive)], 0., []
+                for a, d in zip(arrive, took):
+                    at = max(at, a) + d
+                    late.append(at - a)
+                steady = float(np.median(took))
+                logging.info(f'  stream clock: {len(took)} steps in {took.sum():.0f} s ({1 / steady:.2f} steps/s, {2 * (batch_size // 2) / steady:.0f} images/s); '
+                             f'recording lasts {len(order) / args["stream_fps"]:.0f} s at {args["stream_fps"]:g} kept frames/s; live, training would end {at - len(order) / args["stream_fps"]:.0f} s '
+                             f'after the last frame; behind the camera by {np.median(late):.0f} s (median), {max(late):.0f} s (worst); busy {100 * took.sum() / at:.0f} % of the time')
+            self.add_callback('on_train_end', report)
+            return loader
+
+        def _setup_train(self, *a, **k):
+            super()._setup_train(*a, **k)
+            self.cones = self.model.criterion = ConeLoss(self.model, self.model.init_criterion(), previous, memory, n_classes, args, made)
+            self.add_callback('on_train_epoch_start', lambda t: setattr(t, '_oom_retries', 3))   # out of memory stops the run: ultralytics would halve the batch and go on
+            self.add_callback('on_train_epoch_end', lambda t: (logging.info('  epoch %d: detection %.3f, old->new error %.3f, new->old error %.3f, cones %.3f, views %.3f' % (t.epoch + 1, *np.mean(t.cones.log, 0))), t.cones.log.clear()))
+
+        def build_optimizer(self, model, *a, **k):
+            """after the first task the backbone learns more slowly than the box head (nothing is frozen)"""
+            opt = super().build_optimizer(model, *a, **k)
+            if previous and args['slow'] != 1:
+                m = model.module if hasattr(model, 'module') else model
+                slow = {id(p) for layer in m.model[:SLOW_LAYERS] for p in layer.parameters()}
+                for g in list(opt.param_groups):
+                    mine = [p for p in g['params'] if id(p) in slow]
+                    if mine:
+                        g['params'] = [p for p in g['params'] if id(p) not in slow]
+                        opt.add_param_group({**{k: v for k, v in g.items() if k != 'params'}, 'params': mine, 'lr': g['lr'] * args['slow']})
+            return opt
+
+        def validate(self):                                       # the labels have classes, the head has one: no validation
+            return {}, 0.
+
+        def final_eval(self):
+            from ultralytics.utils.torch_utils import strip_optimizer
+            for f in (self.last, self.best):
+                if f.exists():
+                    strip_optimizer(f)
+
+        def optimizer_step(self):
+            o = self.cones.optimizer
+            self.scaler.unscale_(o)
+            self.scaler.step(o)
+            o.zero_grad()
+            super().optimizer_step()
+    return Trainer
+
+
+class ConeNative(Plain):
+    def __init__(self, args, data):
+        super().__init__(args, data)
+        self.memory, self.unknown = ConeMemory(), len(data.classes)
+        for k, v in dict(cone_weight=1., move_weight=1., memory_images=2000, pseudo_label_threshold=.5, made_per_class=0, made_steps=200,
+                          made_batch=16, made_weight=1., made_share=.3, made_cone=True, view_weight=0., joint_map=False, rebuild_weight=0., sparse=.02, rebuild_first=False, slow=1., ssl_init=None, anchor_weight=0., later_epochs=None, stream=False, stream_updates=6, stream_buffer=256, stream_fps=2.).items():
+            args.setdefault(k, v)
+
+    def incremental_train(self):
+        self.t += 1
+        self.train_items, self.held_out = self.data.task_images(self.t)
+        self.previous, name = self.weights, f'task{self.t + 1}'
+        self.weights = os.path.abspath(os.path.join(self.args['log_dir'], 'runs', name, 'weights', 'last.pt'))
+        state = os.path.join(self.args['log_dir'], f'memory_task{self.t + 1}.pt')
+        if os.path.exists(self.weights) and finished(self.weights) and os.path.exists(state):
+            logging.info(f'task {self.t + 1}: detector and cones found, training skipped')
+            self.memory.__dict__.update(torch.load(state, weights_only=False))
+        else:
+            self.made, clock = None, time.time()
+            if self.previous and self.memory.means and self.args['made_per_class']:
+                torch.manual_seed(self.t)
+                self.made = make_images(self.network(self.previous), self.memory, self.args['made_per_class'], self.args['made_steps'])
+                logging.info(f'task {self.t + 1}: images of old classes made in {time.time() - clock:.0f} s')
+            if not (os.path.exists(self.weights) and finished(self.weights)):
+                clock = time.time()
+                extra = self.pseudo_labels() if self.previous else {}
+                logging.info(f'task {self.t + 1}: boxes of the previous detector found in {time.time() - clock:.0f} s')
+                file = write_dataset(os.path.join(self.args['log_dir'], 'data', name), self.train_items, self.held_out, self.data.classes + ['object'], extra)
+                short = dict(self.args, epochs=self.args['later_epochs']) if self.previous and self.args['later_epochs'] else self.args   # a detector that starts from the previous one needs fewer epochs
+                start = time.time()
+                train_detector(short, file, self.previous or self.args['init'], self.args['log_dir'], name,
+                               cone_trainer(self.previous, self.memory, len(self.data.classes), self.args, self.made))
+                logging.info(f'task {self.t + 1}: detector trained in {time.time() - start:.0f} s')
+            clock = time.time()
+            self.remember()
+            logging.info(f'task {self.t + 1}: cones moved and written in {time.time() - clock:.0f} s')
+            torch.save(self.memory.__dict__, state)
+        self.model = YOLO(self.weights)
+
+    def pseudo_labels(self):
+        """confident boxes of the previous detector that overlap no label; they have no class"""
+        out = {}
+        for (path, boxes), p in zip(self.train_items, predict(YOLO(self.previous), self.train_items, self.args, None, self.args['pseudo_label_threshold'])):
+            if not boxes:
+                continue
+            if len(p):
+                p = p[box_iou(p[:, 1:5], np.array([b[1:] for b in boxes])).max(1) < .5]
+            out[path] = [(self.unknown, *r[1:5]) for r in p]
+        logging.info(f'task {self.t + 1}: {sum(map(len, out.values()))} pseudo-labels')
+        return out
+
+    def network(self, weights):
+        return YOLO(weights).model.float().cuda().eval()
+
+    def remember(self):
+        """moves the stored cones to the new detector, then writes the classes of the task"""
+        rng = np.random.default_rng(self.t)
+        items = [x for x in self.train_items if x[1]]
+        if self.args['stream'] and self.args['stream_buffer']:    # only the frames still in the buffer at the end of the task exist
+            items = sorted(items, key=lambda x: record_key(x[0]))
+            items = [items[i] for i in stream_plan(len(items), self.args['batch_size'] // 2, self.args['stream_updates'], self.args['stream_buffer'], self.args['current_seed'])[1]]
+        items = [items[i] for i in sorted(rng.choice(len(items), min(self.args['memory_images'], len(items)), replace=False))]
+        boxes, labels = [], []
+        for _, b in items:
+            b = [b[i] for i in rng.choice(len(b), min(16, len(b)), replace=False)]
+            lo, size = rng.uniform(0, .7, (4, 2)), rng.uniform(.1, .3, (4, 2))
+            boxes.append(np.r_[np.array([v[1:] for v in b]), np.c_[lo, lo + size]])
+            labels += [v[0] for v in b] + [-1] * 4
+        labels, nets = np.array(labels), [self.network(self.weights)] + ([self.network(self.previous)] if self.previous else [])
+        f = box_features(nets, [(p, b) for (p, _), b in zip(items, boxes)], self.args['image_size'])
+        if self.previous and self.memory.means:
+            parts, at = [], 0
+            new, old, error, weight = f[0].double(), f[1].double(), [], None
+            if self.made is not None:                             # the made images count for made_share of the fit
+                r = torch.rand(len(self.made[0]), 4, 2) * .7
+                regions = torch.cat([torch.tensor(MADE_BOX)[None, None].expand(len(r), 1, 4), torch.cat([r, r + .1 + .2 * torch.rand(len(r), 4, 2)], 2)], 1) * MADE_SIZE
+                with torch.no_grad():
+                    m = [torch.cat([tensor_features(n, x.cuda().float() / 255, g.cuda()).cpu() for x, g in zip(self.made[0].split(64), regions.split(64))]) for n in nets]
+                share = self.args['made_share']
+                weight = torch.cat([torch.full((len(new),), (1 - share) / len(new)), torch.full((len(m[0]),), share / len(m[0]))]).double()
+                new, old = torch.cat([new, m[0].double()]), torch.cat([old, m[1].double()])
+            for d in ([new.shape[1]] if self.args['joint_map'] else [d for d in self.dims(nets[0]) for _ in range(2)]):
+                A, b = linear(old[:, at:at + d], new[:, at:at + d], weight)
+                error.append(float(((old[:, at:at + d] @ A + b - new[:, at:at + d]).pow(2).mean(0) / new[:, at:at + d].var(0).clamp(min=1e-8)).mean()))
+                parts.append((A, b))
+                at += d
+            self.memory.move(torch.block_diag(*[A for A, _ in parts]), torch.cat([b for _, b in parts]))
+            logging.info(f'task {self.t + 1}: cones of {len(self.memory.means)} classes moved; error of the map per layer {np.round(error, 3).tolist()}')
+        self.memory.write(f[0][torch.from_numpy(labels >= 0)], labels[labels >= 0])
+        logging.info(f'task {self.t + 1}: {int((labels >= 0).sum())} boxes of {len(items)} images written, {len(self.memory.means)} classes in the cones')
+
+    @staticmethod
+    def dims(net):
+        store = {}
+        hooks = [net.model[i].register_forward_hook(lambda _, a, o, i=i: store.__setitem__(i, o.shape[1])) for i in LAYERS]
+        with torch.no_grad():
+            net(torch.zeros(1, 3, 64, 64, device='cuda'))
+        [h.remove() for h in hooks]
+        return [store[i] for i in LAYERS]
+
+    def eval_task(self):
+        seen, test = self.data.seen(self.t), self.data.test
+        found = predict(self.model, test, self.args)
+        f = box_features([self.network(self.weights)], [(path, p[:, 1:5]) for (path, _), p in zip(test, found)], self.args['image_size'])[0]
+        out = {k: self.score(name_boxes(found, v, seen)) for k, v in self.memory.probabilities(f, seen).items()}
+        objects = [np.c_[np.zeros(len(g)), g[:, 1:]] for g in (g[np.isin(g[:, 0], seen)] for g in self.data.ground_truth)]
+        out['boxes_only'] = {k: v for k, v in score(found, objects, [[0]]).items() if k != 'mAP50_by_task'}
+        return out

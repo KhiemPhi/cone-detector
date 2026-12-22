@@ -1,0 +1,22 @@
+{
+ "python": "~/venvs/mddetr/bin/python",
+ "script": "baselines/mddetr_protocol.py",
+ "args": [
+  "--dataset",
+  "gc6d",
+  "--split",
+  "inc10",
+  "--prefix",
+  "mddetr_lr5e-4_ep12",
+  "--step-images",
+  "8",
+  "--base-lr",
+  "2e-4",
+  "--lr",
+  "5e-4",
+  "--lr-old",
+  "1e-4",
+  "--epochs",
+  "12"
+ ]
+}

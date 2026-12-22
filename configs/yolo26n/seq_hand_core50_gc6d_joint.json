@@ -1,0 +1,15 @@
+{
+    "prefix": "joint",
+    "dataset": "sequence",
+    "data_path": "data/yolo_protocols/seq_hand_core50_gc6d",
+    "split": "joint",
+    "seed": [
+        0
+    ],
+    "init": "yolo26n-cls.pt",
+    "epochs": 30,
+    "batch_size": 64,
+    "image_size": 640,
+    "num_workers": 4,
+    "method": "plain"
+}

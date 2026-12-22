@@ -1,0 +1,10 @@
+{
+ "python": "~/venvs/mmdet3/bin/python",
+ "script": "baselines/erd_protocol.py",
+ "args": [
+  "--dataset",
+  "core50",
+  "--split",
+  "inc10"
+ ]
+}
