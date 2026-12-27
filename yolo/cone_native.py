@@ -30,6 +30,8 @@ from ultralytics import YOLO
 from ultralytics.models.yolo.detect import DetectionTrainer
 from ultralytics.nn.tasks import DetectionModel
 
+from yolo import cone_head
+from yolo import distill
 from yolo.crop_memory import name_boxes, weighted_rays
 from yolo.data import write_dataset
 from yolo.detector import letterbox, predict, train_detector
@@ -45,6 +47,7 @@ SLOW_LAYERS = 11                # the backbone of YOLO26: layers 0 to 10
 class ConeMemory:
     def __init__(self, k=K):
         self.k, self.means, self.counts, self.rays, self.weights, self.scatter = k, {}, {}, {}, {}, 0.
+        self.far = {}                                             # class -> how far its own held-out boxes are from its mean (see known)
 
     def write(self, features, labels):
         x = features.double()
@@ -89,22 +92,47 @@ class ConeMemory:
         return {k: np.concatenate(v) if v else np.zeros((0, len(classes))) for k, v in out.items()}
 
 
-def known(memory, features, classes, temperature, both=False):
-    """"None of these": in (0, 1], small for a box that is far from every stored class. d2 is the squared distance to the nearest class
-    mean (and ray) in the metric of the readout, e0 = trace(P S) what it is expected to be for a box of the class itself:
-    exp(-max(0, d2 - e0) / (2 T e0)). Uses the cone memory only."""
+def metric(memory):
+    """spread, the metric P of the readout, and e0 = trace(P S): the expected squared distance of a box to the mean of its own class"""
     s = memory.spread()
     S = memory.scatter / sum(memory.counts.values()) / s[:, None] / s
     P = torch.linalg.inv(.7 * S + .3 * torch.eye(len(S), dtype=S.dtype))
-    e0, out = float((P * S).sum()), []
-    means = torch.stack([memory.means[c] for c in classes]) / s
-    rays = torch.cat([torch.from_numpy(memory.rays[c]) for c in classes]) / s
+    return s, P, float((P * S).sum())
+
+
+def far(memory, features, labels):
+    """{class: median squared distance of its boxes to its mean, as a multiple of e0}; measured on held-out boxes when a class is written"""
+    s, P, e0 = metric(memory)
+    out = {}
+    for c in np.unique(labels).tolist():
+        if c in memory.means:
+            z = (features[torch.from_numpy(labels == c)].double() - memory.means[c]) / s
+            out[c] = float(((z @ P) * z).sum(1).median()) / e0
+    return out
+
+
+def known(memory, features, classes, temperature, ratios=None):
+    """"None of these": in (0, 1], small for a box that is far from every stored class. d2 is the squared distance to the nearest class
+    mean in the metric of the readout; the reference is what d2 was for held-out boxes of that class when it was written
+    (memory.far, a multiple of e0; 1 if not stored): exp(-max(0, d2 - reference) / (2 T reference)). Uses the cone memory only."""
+    s, P, e0 = metric(memory)
+    ratios = memory.__dict__.get('far', {}) if ratios is None else ratios
+    middle = float(np.median(list(ratios.values()))) if ratios else 1.
+    means, out = torch.stack([memory.means[c] for c in classes]) / s, []
+    ref = e0 * torch.tensor([ratios.get(c, middle) for c in classes], dtype=torch.double)
     for q in features.split(20000):
         q = q.double() / s
-        qq = ((q @ P) * q).sum(1)
-        k = lambda v: torch.exp(-((qq[:, None] - 2 * (q @ (v @ P).T - .5 * ((v @ P) * v).sum(1))).min(1).values - e0).clamp(min=0) / (2 * temperature * e0))
-        out.append((k(means) * k(rays) if both else k(means)).numpy())
+        d2, near = (((q @ P) * q).sum(1)[:, None] - 2 * (q @ (means @ P).T - .5 * ((means @ P) * means).sum(1))).min(1)
+        out.append(torch.exp(-(d2 - ref[near]).clamp(min=0) / (2 * temperature * ref[near])).numpy())
     return np.concatenate(out) if out else np.zeros(0)
+
+
+def smaller_share(a, b):
+    """(n, m) intersection of the boxes a and b as a share of the smaller of the two"""
+    a, b = np.asarray(a, float), np.asarray(b, float)
+    i = np.clip(np.minimum(a[:, None, 2:], b[None, :, 2:]) - np.maximum(a[:, None, :2], b[None, :, :2]), 0, None).prod(2)
+    size = lambda x: (x[:, 2:] - x[:, :2]).prod(1)
+    return i / np.maximum(np.minimum(size(a)[:, None], size(b)[None]), 1e-12)
 
 
 class Boxes(torch.utils.data.Dataset):
@@ -127,6 +155,7 @@ class Boxes(torch.utils.data.Dataset):
 def box_features(nets, items, size, workers=6):
     """per network the (boxes, D) features of all boxes, in order"""
     store, out, hooks = {}, [[] for _ in nets], []
+    taps = [cone_head.Tap(net) if cone_head.has_head(net) else None for net in nets]
     for n, net in enumerate(nets):
         hooks += [net.model[i].register_forward_hook(lambda _, a, o, n=n, i=i: store.__setitem__((n, i), o)) for i in LAYERS]
     for x, b in torch.utils.data.DataLoader(Boxes(items, size), 1, num_workers=workers, collate_fn=lambda v: v[0]):
@@ -135,8 +164,14 @@ def box_features(nets, items, size, workers=6):
         x, b = x[None].cuda(), b.cuda()
         for n, net in enumerate(nets):
             net(x)
+            if taps[n]:
+                f = cone_head.read_boxes(taps[n], torch.cat([torch.zeros(len(b), 1, device='cuda'), b.float()], 1))
+                if cone_head.reads_both(net):
+                    f = torch.cat([f] + [pooled(store[n, i], [b], store[n, i].shape[3] / x.shape[3]) for i in LAYERS], 1)
+                out[n].append(f.cpu())
+                continue
             out[n].append(torch.cat([pooled(store[n, i], [b], store[n, i].shape[3] / x.shape[3]) for i in LAYERS], 1).cpu())
-    [h.remove() for h in hooks]
+    [h.remove() for h in hooks], [t.close() for t in taps if t]
     return [torch.cat(v) if v else torch.zeros(0, 0) for v in out]
 
 
@@ -158,6 +193,43 @@ def linear(u, v, weight=None):
     return A, mv - mu @ A
 
 
+def fitted(u, v, weight, way):
+    """way ('ridge', strength): one ridge map;  ('gain', strength): gain and offset per channel, plus a ridge map of what they leave over"""
+    kind, lam = way
+    q = (torch.ones(len(u), dtype=u.dtype) if weight is None else weight.to(u.dtype))[:, None]
+    q = q / q.sum()
+    mu, mv = (q * u).sum(0), (q * v).sum(0)
+    var = (q * (u - mu) ** 2).sum(0)
+    A0, b0 = torch.zeros(u.shape[1], u.shape[1], dtype=u.dtype), torch.zeros(u.shape[1], dtype=u.dtype)
+    if kind == 'gain':
+        g = ((q * (u - mu) * (v - mv)).sum(0) / var.clamp(min=1e-9)).clamp(.25, 4.)
+        A0, b0 = torch.diag(g), mv - mu * g
+    r = v - (u @ A0 + b0)
+    mr, s = (q * r).sum(0), var.sqrt().clamp(min=1e-6)
+    a = (u - mu) / s
+    A = torch.linalg.solve((q * a).T @ a + lam * torch.eye(u.shape[1], dtype=u.dtype), (q * a).T @ (r - mr)) / s[:, None]
+    return A0 + A, b0 + mr - mu @ A
+
+
+WAYS = [('ridge', .01), ('ridge', .1), ('gain', .1), ('gain', 1.), ('gain', 10.)]
+
+
+def chosen_map(u, v, weight, groups):
+    """The map whose way of fitting carries the made images of old classes best: rows with group 0 or 1 (the made images, in two halves)
+    are left out of the fit in turn and the error on them decides; rows with group -1 (real images of the task) are always in the fit.
+    The map has to be right where the old cones are, and the made images are the only data there."""
+    err = []
+    for way in WAYS:
+        e = 0.
+        for g in (0, 1):
+            fit, out = groups != g, groups == g
+            A, b = fitted(u[fit], v[fit], weight[fit], way)
+            e += float((((u[out] @ A + b - v[out]) ** 2).mean(0) / v[out].var(0).clamp(min=1e-12)).mean()) / 2
+        err.append(e)
+    way = WAYS[int(np.argmin(err))]
+    return fitted(u, v, weight, way), way, err
+
+
 MADE_SIZE, MADE_BOX = 384, (.2, .2, .8, .8)
 
 
@@ -165,11 +237,15 @@ def tensor_features(net, x, boxes, grad=False):
     """x (n, 3, h, w), boxes (n, k, 4) in pixels -> (n k, D)"""
     store = {}
     hooks = [net.model[i].register_forward_hook(lambda _, a, o, i=i: store.__setitem__(i, o)) for i in LAYERS]
+    tap = cone_head.Tap(net) if cone_head.has_head(net) else None
     with torch.set_grad_enabled(grad):
         net(x)
         rois = torch.cat([torch.arange(len(x), device=x.device).repeat_interleave(boxes.shape[1])[:, None].float(), boxes.flatten(0, 1)], 1)
-        f = torch.cat([pooled(store[i], rois, store[i].shape[3] / x.shape[3]) for i in LAYERS], 1)
-    [h.remove() for h in hooks]
+        parts = [cone_head.read_boxes(tap, rois.float())] if tap else []
+        if not tap or cone_head.reads_both(net):
+            parts += [pooled(store[i], rois, store[i].shape[3] / x.shape[3]) for i in LAYERS]
+        f = torch.cat(parts, 1)
+    [h.remove() for h in hooks], tap and tap.close()
     return f
 
 
@@ -212,10 +288,13 @@ class ConeLoss:
         self.base, self.nc, self.args, self.new, self.old, self.log, self.ready = base, n_classes, args, {}, {}, [], False
         self.model, self.made = model, made
         self.memory = memory if memory is not None and memory.means else None
-        self.teacher = YOLO(previous).model.float().cuda().eval().requires_grad_(False) if previous else None
+        self.taught = args.get('_distill')                        # the tables of the teacher experiment (yolo/distill.py), or None
+        self.teacher = YOLO(previous).model.float().cuda().eval().requires_grad_(False) if previous and (args['move_weight'] or made is not None) else None
         self.first, self.start = {}, None
+        self.tap = cone_head.Tap(model) if cone_head.has_head(model) else None      # the cones live on the features of this head (yolo/cone_head.py)
+        self.old_tap = cone_head.Tap(self.teacher) if self.tap and self.teacher else None
         if args['anchor_weight']:                                 # the backbone before any detector training: what it saw must stay readable
-            self.start = DetectionModel(os.path.basename(args['init']).replace('-cls.pt', '.yaml'), nc=1, verbose=False)
+            self.start = DetectionModel(re.sub(r'(-cls)?\.pt$', '.yaml', os.path.basename(args['init'])), nc=1, verbose=False)
             self.start.load(torch.load(args['init'], map_location='cpu', weights_only=False))
             if args['ssl_init']:
                 self.start.load_state_dict({k: v for k, v in torch.load(args['ssl_init'], map_location='cpu')['model'].items() if int(k.split('.')[1]) <= LAYERS[-1]}, strict=False)
@@ -232,7 +311,10 @@ class ConeLoss:
 
     def build(self):
         self.dims = [self.new[i].shape[1] for i in LAYERS]
-        D = 2 * sum(self.dims)
+        self.both = self.tap is not None and cone_head.reads_both(self.model)
+        head, box = [cone_head.DIM] if self.tap else [], [d for d in self.dims for _ in range(2)] if not self.tap or self.both else []
+        D = sum(head) + sum(box)
+        self.slices = [slice(0, sum(head))] * bool(head) + [slice(sum(head), D)] * bool(box)   # each has its own cone loss
         self.rays = torch.nn.Parameter(.01 * torch.randn(self.nc, K, D, device='cuda'))
         self.seen, self.center, self.scale = torch.zeros(self.nc, dtype=torch.bool, device='cuda'), None, None
         self.project = torch.nn.Linear(D, 128).cuda()
@@ -248,9 +330,13 @@ class ConeLoss:
             for m in self.readers:
                 torch.nn.init.eye_(m.weight), torch.nn.init.zeros_(m.bias)
                 params += list(m.parameters())
+        if self.taught is not None:
+            self.head = distill.load_head(self.taught['previous_head'], self.dims, self.taught['targets'].shape[1], self.args['context'])
+            params += list(self.head.parameters())
         if self.teacher:
-            self.maps, self.back = ([torch.nn.Linear(d, d).cuda() for d in self.dims] for _ in range(2))
-            for m in self.maps + self.back:
+            self.maps, self.back = ([torch.nn.Linear(d, d).cuda() for d in self.dims] if not self.tap or self.both else [] for _ in range(2))
+            self.head_maps = [torch.nn.Linear(cone_head.DIM, cone_head.DIM).cuda() for _ in range(2)] if self.tap else []   # old -> new, new -> old
+            for m in self.maps + self.back + self.head_maps:
                 torch.nn.init.eye_(m.weight), torch.nn.init.zeros_(m.bias)
                 params += list(m.parameters())
         if self.memory:
@@ -282,8 +368,16 @@ class ConeLoss:
             out = out + ((a @ R - z).pow(2).sum(1).mean() / z.pow(2).sum(1).mean().clamp(min=1e-6) + self.args['sparse'] * a.sum(1).mean() / z.norm(dim=1).mean().clamp(min=1e-6)) / len(LAYERS)
         return out
 
+    def averages(self, rois, width):
+        return torch.cat([pooled(self.new[i], rois, self.new[i].shape[3] / width) for i in LAYERS], 1)
+
     def carried(self, x):
         """features of the previous detector -> where the current maps put them"""
+        if self.tap:
+            h, x = self.head_maps[0](x[:, :cone_head.DIM]), x[:, cone_head.DIM:]
+            if not self.both:
+                return h
+            return torch.cat([h] + [m(v) for m, v in zip([m for m in self.maps for _ in range(2)], x.split([d for d in self.dims for _ in range(2)], 1))], 1)
         return torch.cat([m(v) for m, v in zip([m for m in self.maps for _ in range(2)], x.split([d for d in self.dims for _ in range(2)], 1))], 1)
 
     def cones(self, fresh, y):
@@ -299,18 +393,27 @@ class ConeLoss:
             if self.center is None:
                 self.center, self.scale = center, scale
             self.center, self.scale = .99 * self.center + .01 * center, .99 * self.scale + .01 * scale
-            floor = .05 * float(self.scale.median()) + 1e-6
             self.seen[y] = True
-        unit = lambda v: F.normalize((v - self.center) / self.scale.clamp(min=floor), dim=-1)
-        R = F.normalize(self.rays, dim=2)
-        if self.memory:
-            R = R.index_copy(0, self.qt, unit(points))
         t = torch.cat([y, self.qt[torch.from_numpy(q).cuda()]]) if len(z) else y
-        cos = torch.einsum('nd,ckd->nck', unit(torch.cat([fresh, z])), R)
-        s = (torch.softmax(10 * cos, 2) * cos).sum(2) - MARGIN * F.one_hot(t, self.nc)
-        return F.cross_entropy((SCALE * s).masked_fill(~self.seen, -1e4), t)
+        x, loss = torch.cat([fresh, z]), 0.
+        for part in self.slices:
+            floor = .05 * float(self.scale[part].median()) + 1e-6
+            unit = lambda v: F.normalize((v[..., part] - self.center[part]) / self.scale[part].clamp(min=floor), dim=-1)
+            R = F.normalize(self.rays[..., part], dim=2)
+            if self.memory:
+                R = R.index_copy(0, self.qt, unit(points))
+            cos = torch.einsum('nd,ckd->nck', unit(x), R)
+            v = (torch.softmax(10 * cos, 2) * cos).sum(2) - MARGIN * F.one_hot(t, self.nc)
+            loss = loss + F.cross_entropy((SCALE * v).masked_fill(~self.seen, -1e4), t)
+        return loss
 
     def __call__(self, preds, batch):
+        t = self.taught
+        if t is not None:                                          # labels are box numbers: class and teacher feature by table; hands are no objects
+            raw = batch['cls'].view(-1).long().cuda()
+            keep = (t['inst_class'][raw] <= self.nc).to(batch['cls'].device)
+            hand_b, hand_j = batch['bboxes'][~keep].cuda().float(), batch['batch_idx'][~keep].cuda().long().view(-1)
+            batch, inst = dict(batch, cls=batch['cls'][keep], bboxes=batch['bboxes'][keep], batch_idx=batch['batch_idx'][keep]), raw[keep.cuda()]
         loss, items = self.base(preds, dict(batch, cls=torch.zeros_like(batch['cls'])))
         if not torch.is_grad_enabled():
             return loss, items
@@ -325,10 +428,16 @@ class ConeLoss:
                     x = m(x)
         if not self.ready:
             self.build()
+        now, was = self.tap and self.tap.features(), None
+        if self.old_tap:
+            with torch.no_grad():
+                was = self.old_tap.features()
         zero = torch.zeros((), device='cuda')
-        forth = back = cone = rebuilt = anchor = zero
+        forth = back = cone = rebuilt = anchor = taught = zero
         with torch.autocast('cuda', enabled=False):
             b, j, cls = batch['bboxes'].cuda().float(), batch['batch_idx'].cuda().long().view(-1), batch['cls'].cuda().long().view(-1)
+            if t is not None:
+                cls = t['inst_class'][inst]
             def movement(p, at, share):
                 nonlocal forth, back
                 p = p.clamp(0, .9999)
@@ -338,6 +447,19 @@ class ConeLoss:
                     n, o = self.new[i][at, :, r, c].float(), self.old[i][at, :, r, c].float()
                     forth = forth + share * ((forward(o) - n).pow(2).mean(0) / n.detach().var(0).clamp(min=1e-4)).mean() / len(LAYERS)
                     back = back + share * ((backward(n) - o).pow(2).mean(0) / o.var(0).clamp(min=1e-4)).mean() / len(LAYERS)
+
+            def head_movement(now, was, rois, share):
+                """the same for the cone head: at the points that predict the boxes, and as many points anywhere"""
+                nonlocal forth, back
+                img_, at_ = torch.randint(len(now), (POINTS,), device='cuda'), torch.randint(now.shape[1], (POINTS,), device='cuda')
+                if len(rois):
+                    q = torch.randint(len(rois), (POINTS,), device='cuda')
+                    best = cone_head.points_of(rois, *self.tap.predictions())[0]
+                    img_, at_ = torch.cat([rois[q, 0].long(), img_]), torch.cat([best[q, torch.randint(best.shape[1], (POINTS,), device='cuda')], at_])
+                n, o = now[img_, at_], was[img_, at_]
+                level = lambda v: v.var(0).clamp(min=.05 * float(v.var(0).mean()) + 1e-6)   # a channel that hardly varies must not dominate
+                forth = forth + self.args['head_hold'] * share * ((self.head_maps[0](o) - n).pow(2).mean(0) / level(n.detach())).mean()
+                back = back + self.args['head_hold'] * share * ((self.head_maps[1](n) - o).pow(2).mean(0) / level(o)).mean()
 
             if self.start is not None:                                # a linear reader of the present features gives back those of the start
                 p, at = torch.rand(2 * POINTS, 2, device='cuda').clamp(0, .9999), torch.randint(len(img), (2 * POINTS,), device='cuda')
@@ -349,7 +471,9 @@ class ConeLoss:
                     r, c = (p[:, 1] * h).long(), (p[:, 0] * w).long()
                     n, o = self.new[i][at, :, r, c].float(), self.first[i][at, :, r, c].float()
                     anchor = anchor + ((reader(n) - o).pow(2).mean(0) / o.var(0).clamp(min=1e-4)).mean() / len(LAYERS)
-            if self.teacher:
+            if self.old_tap:
+                head_movement(now, was, torch.cat([j[:, None].float(), torch.cat([b[:, :2] - b[:, 2:] / 2, b[:, :2] + b[:, 2:] / 2], 1) * img.shape[3]], 1), 1.)
+            if self.teacher and (not self.tap or self.both):
                 p, at = torch.rand(POINTS, 2, device='cuda'), torch.randint(len(img), (POINTS,), device='cuda')
                 if len(b):                                            # half of the points inside boxes
                     k = torch.randint(len(b), (POINTS,), device='cuda')
@@ -363,11 +487,38 @@ class ConeLoss:
             k = (cls < self.nc).nonzero()[:, 0]                       # boxes with a class; pseudo-labels have none
             fresh, y = None, cls[:0]
             if len(k) > 1:
-                k = k[torch.randperm(len(k), device='cuda')[:SAMPLES]]
+                k = k[torch.randperm(len(k), device='cuda')[:4 * SAMPLES if self.tap else SAMPLES]]
                 xy = torch.cat([b[k, :2] - b[k, 2:] / 2, b[k, :2] + b[k, 2:] / 2], 1) * img.shape[3]
-                fresh, y = torch.cat([pooled(self.new[i], torch.cat([j[k, None].float(), xy], 1), self.new[i].shape[3] / img.shape[3]) for i in LAYERS], 1), cls[k]
+                if self.tap:                                          # each box as it will be read, and at one of its points alone
+                    rois = torch.cat([j[k, None].float(), xy], 1)
+                    at, w = cone_head.points_of(rois, *self.tap.predictions(), 2 * cone_head.BEST)
+                    best = w[:, :cone_head.BEST]
+                    one = torch.multinomial((w > 0).float(), 1)
+                    fresh = torch.cat([cone_head.read(now, rois, at[:, :cone_head.BEST], best / best.sum(1, keepdim=True)), cone_head.read(now, rois, at.gather(1, one), torch.ones_like(one, dtype=torch.float))])
+                    if self.both:
+                        fresh = torch.cat([fresh, self.averages(rois, img.shape[3]).repeat(2, 1)], 1)
+                    y = cls[k].repeat(2)
+                else:
+                    fresh, y = torch.cat([pooled(self.new[i], torch.cat([j[k, None].float(), xy], 1), self.new[i].shape[3] / img.shape[3]) for i in LAYERS], 1), cls[k]
                 if self.rebuilding:
                     rebuilt = self.rebuild(torch.cat([j[k, None].float(), xy], 1), img.shape[3])
+                if t is not None:                                     # the head's feature of a box = the teacher's feature of its crop
+                    z, kind = self.head(self.new[LAYERS[-1]], fresh, torch.cat([j[k, None].float(), xy], 1), img.shape[2:])
+                    z, goal = F.normalize(z.float(), dim=1), t['targets'][inst[k]]
+                    own = (z * goal).sum(1)
+                    taught = 1 - own.mean() + 10 * F.mse_loss(z @ z.T, goal @ goal.T)
+                    if self.args['apart_weight'] and len(z) > 3:      # a stream shows one object at a time: the same answer for every box would do.
+                        zc, gc = F.normalize(z - z.mean(0), dim=1), F.normalize(goal - goal.mean(0), dim=1)   # So also: what sets a box apart from the others of the batch
+                        taught = taught + self.args['apart_weight'] * (1 - (zc * gc).sum(1).mean())
+                    if len(t['rays']):                                # and closer to it than to the cones of every other class
+                        other = t['ray_class'][None] != y[:, None]
+                        logits = torch.cat([own[:, None], (z @ t['rays'].T).masked_fill(~other, -1e4)], 1) / .1
+                        taught = taught + self.args['alike_weight'] * F.cross_entropy(logits, torch.zeros(len(z), dtype=torch.long, device='cuda'))
+                    if kind is not None:
+                        known_hands = torch.tensor([os.path.basename(f) in t['hands'] for f in batch['im_file']], device='cuda')
+                        cells = distill.cell_kinds(kind.shape[2:], j, b, hand_j, hand_b, known_hands, len(img))
+                        if (cells >= 0).any():
+                            taught = taught + self.args['kind_weight'] * F.cross_entropy(kind.float(), cells, ignore_index=distill.UNSURE)
         if self.made is not None and self.teacher and fresh is not None:   # images made from the old cones: a second pass of both detectors
             n = self.args['made_batch']
             k = torch.randint(len(self.made[0]), (n,))
@@ -381,17 +532,26 @@ class ConeLoss:
             for m in bn:                                              # running statistics, and no update of them by made images
                 m.training = False
             self.model(x)
+            now = self.tap and self.tap.features()
             for m in bn:
                 m.training = True
             with torch.autocast('cuda', enabled=False):
                 box = torch.tensor(MADE_BOX, device='cuda') * MADE_SIZE + torch.tensor([dx, dy, dx, dy], device='cuda')
                 rois = torch.cat([torch.arange(n, device='cuda')[:, None].float(), box[None].expand(n, 4)], 1)
                 if self.args['made_cone']:                            # the made images as examples of their old class in the cone loss
-                    fresh = torch.cat([fresh, torch.cat([pooled(self.new[i], rois, self.new[i].shape[3] / MADE_SIZE) for i in LAYERS], 1)])
+                    more = [cone_head.read(now, rois, *cone_head.points_of(rois, *self.tap.predictions()))] if self.tap else []
+                    if not self.tap or self.both:
+                        more.append(self.averages(rois, MADE_SIZE))
+                    fresh = torch.cat([fresh, torch.cat(more, 1)])
                     y = torch.cat([y, self.made[1][k].cuda()])
-                at = torch.randint(n, (POINTS // 2,), device='cuda')
-                inside = (box[None, :2] + torch.rand(POINTS // 2, 2, device='cuda') * (box[2:] - box[:2])) / MADE_SIZE
-                movement(torch.where(torch.rand(POINTS // 2, 1, device='cuda') < .5, inside, torch.rand(POINTS // 2, 2, device='cuda')), at, self.args['made_weight'])
+                if self.old_tap:
+                    with torch.no_grad():
+                        was = self.old_tap.features()
+                    head_movement(now, was, rois, self.args['made_weight'])
+                if not self.tap or self.both:
+                    at = torch.randint(n, (POINTS // 2,), device='cuda')
+                    inside = (box[None, :2] + torch.rand(POINTS // 2, 2, device='cuda') * (box[2:] - box[:2])) / MADE_SIZE
+                    movement(torch.where(torch.rand(POINTS // 2, 1, device='cuda') < .5, inside, torch.rand(POINTS // 2, 2, device='cuda')), at, self.args['made_weight'])
         view = zero
         if first is not None:                                         # the second view: mirrored, half size, other colours
             x = F.interpolate(img.float(), scale_factor=.5, mode='bilinear', align_corners=False).flip(3)
@@ -410,11 +570,16 @@ class ConeLoss:
                 logits, target = code(first) @ code(second).T / .1, torch.arange(len(first), device='cuda')
                 view = (F.cross_entropy(logits, target) + F.cross_entropy(logits.T, target)) / 2
         with torch.autocast('cuda', enabled=False):
-            if fresh is not None:
+            if fresh is not None and self.args['cone_weight']:
                 cone = self.cones(fresh, y)
-            extra = self.args['move_weight'] * (forth + back) + self.args['cone_weight'] * cone + self.args['view_weight'] * view + self.args['rebuild_weight'] * rebuilt + self.args['anchor_weight'] * anchor
-        self.log.append([float(loss.sum()) / len(img), float(forth), float(back), float(cone), float(view) + float(rebuilt) + float(anchor)])
+            extra = self.args['move_weight'] * (forth + back) + self.args['cone_weight'] * cone + self.args['view_weight'] * view + self.args['rebuild_weight'] * rebuilt + self.args['anchor_weight'] * anchor + self.args['distill_weight'] * taught
+        self.log.append([float(loss.sum()) / len(img), float(forth), float(back), float(cone), float(view) + float(rebuilt) + float(anchor) + float(taught)])
         return loss.sum() + extra * len(img), items
+
+
+def frame_key(path):
+    """the name of a frame without the task it was filed under"""
+    return os.path.basename(path).split('__', 1)[-1]
 
 
 def record_key(name):
@@ -486,6 +651,8 @@ def cone_trainer(previous, memory, n_classes, args, made=None):
     class Trainer(DetectionTrainer):
         def get_model(self, cfg=None, weights=None, verbose=True):
             model = DetectionModel(cfg, nc=1, ch=self.data['channels'], verbose=False)
+            if args['cone_head']:
+                cone_head.attach(model, args['cone_head'] == 'both')                           # before loading: the head of the previous detector is taken over
             if weights:
                 model.load(weights)
             if not previous and args['ssl_init']:                 # the backbone as the label-free stage left it (yolo/cone_ssl.py)
@@ -530,6 +697,8 @@ def cone_trainer(previous, memory, n_classes, args, made=None):
         def _setup_train(self, *a, **k):
             super()._setup_train(*a, **k)
             self.cones = self.model.criterion = ConeLoss(self.model, self.model.init_criterion(), previous, memory, n_classes, args, made)
+            if args.get('_distill') is not None:
+                self.add_callback('on_train_end', lambda t: torch.save(t.cones.head.state_dict(), args['_distill']['head']) if t.cones.ready else None)
             self.add_callback('on_train_epoch_start', lambda t: setattr(t, '_oom_retries', 3))   # out of memory stops the run: ultralytics would halve the batch and go on
             self.add_callback('on_train_epoch_end', lambda t: (logging.info('  epoch %d: detection %.3f, old->new error %.3f, new->old error %.3f, cones %.3f, views %.3f' % (t.epoch + 1, *np.mean(t.cones.log, 0))), t.cones.log.clear()))
 
@@ -569,8 +738,14 @@ class ConeNative(Plain):
         super().__init__(args, data)
         self.memory, self.unknown = ConeMemory(), len(data.classes)
         for k, v in dict(cone_weight=1., move_weight=1., memory_images=2000, pseudo_label_threshold=.5, made_per_class=0, made_steps=200,
-                          made_batch=16, made_weight=1., made_share=.3, made_cone=True, view_weight=0., joint_map=False, rebuild_weight=0., sparse=.02, rebuild_first=False, slow=1., ssl_init=None, anchor_weight=0., later_epochs=None, stream=False, stream_updates=6, stream_buffer=256, stream_fps=2., reject=(1., 2., 4.)).items():
+                          made_batch=16, made_weight=1., made_share=.3, made_cone=True, view_weight=0., joint_map=False, rebuild_weight=0., sparse=.02, rebuild_first=False, slow=1., ssl_init=None, anchor_weight=0., later_epochs=None, stream=False, stream_updates=6, stream_buffer=256, stream_fps=2., reject=(2.,), map_choice=False, distill=None, context=True, distill_weight=1., alike_weight=.5, kind_weight=.5, apart_weight=0., reader=0., hands=None, pseudo_overlap=1., cone_head=False, head_hold=1.).items():
             args.setdefault(k, v)
+        if args['distill']:                                       # the teacher's feature of every labelled box; the hands of the frames
+            self.table, self.hand_boxes = {frame_key(k): v for k, v in torch.load(args['distill']).items()}, {}
+            for file in (f for f in os.listdir(args['hands'] or '.') if args['hands'] and f.startswith('index_')):
+                for line in open(os.path.join(args['hands'], file)):
+                    name, _, _, _, x, y = line.split()
+                    self.hand_boxes[frame_key(name[:-4] + '.jpg')] = (os.path.join(args['hands'], name), int(x), int(y))
 
     def incremental_train(self):
         self.t += 1
@@ -583,6 +758,9 @@ class ConeNative(Plain):
             self.memory.__dict__.update(torch.load(state, weights_only=False))
         else:
             self.made, clock = None, time.time()
+            if self.args['distill']:                              # the teacher has watched the task's frames: its cones of the new classes
+                rows = [(self.table[frame_key(p)], [v[0] for v in b]) for p, b in self.train_items if b]
+                self.memory.write(torch.cat([f for f, _ in rows]).double(), np.array(sum((c for _, c in rows), [])))
             if self.previous and self.memory.means and self.args['made_per_class']:
                 torch.manual_seed(self.t)
                 self.made = make_images(self.network(self.previous), self.memory, self.args['made_per_class'], self.args['made_steps'])
@@ -591,17 +769,56 @@ class ConeNative(Plain):
                 clock = time.time()
                 extra = self.pseudo_labels() if self.previous else {}
                 logging.info(f'task {self.t + 1}: boxes of the previous detector found in {time.time() - clock:.0f} s')
-                file = write_dataset(os.path.join(self.args['log_dir'], 'data', name), self.train_items, self.held_out, self.data.classes + ['object'], extra)
+                items, names = self.train_items, self.data.classes + ['object']
+                if self.args['distill']:
+                    items, extra, names = self.instances(extra)
+                file = write_dataset(os.path.join(self.args['log_dir'], 'data', name), items, self.held_out, names, extra)
                 short = dict(self.args, epochs=self.args['later_epochs']) if self.previous and self.args['later_epochs'] else self.args   # a detector that starts from the previous one needs fewer epochs
                 start = time.time()
                 train_detector(short, file, self.previous or self.args['init'], self.args['log_dir'], name,
                                cone_trainer(self.previous, self.memory, len(self.data.classes), self.args, self.made))
+                self.args.pop('_distill', None)
                 logging.info(f'task {self.t + 1}: detector trained in {time.time() - start:.0f} s')
             clock = time.time()
             self.remember()
             logging.info(f'task {self.t + 1}: cones moved and written in {time.time() - clock:.0f} s')
             torch.save(self.memory.__dict__, state)
         self.model = YOLO(self.weights)
+
+    def head_file(self, weights):
+        return os.path.join(os.path.dirname(weights), 'head.pt') if weights else None
+
+    def head(self, net):
+        return distill.load_head(self.head_file(self.weights), self.dims(net), len(next(iter(self.table.values()))[0]), self.args['context']).eval()
+
+    def instances(self, extra):
+        """the task's labels with the number of the box as its class, so that a box keeps its teacher feature through the
+        augmentations; pseudo-labels and hands get two numbers of their own. Sets the tables the loss reads."""
+        from PIL import Image
+        nc, classes, targets, items, hands = len(self.data.classes), [], [], [], set()
+        for path, boxes in self.train_items:
+            f = self.table.get(frame_key(path), [])
+            assert len(f) == len(boxes), path
+            items.append((path, [(len(classes) + i, *b[1:]) for i, b in enumerate(boxes)]))
+            classes += [b[0] for b in boxes]
+            targets += list(f)
+        n = len(classes)
+        extra = {p: [(n, *r[1:]) for r in rows] for p, rows in extra.items()}
+        for path, boxes in self.train_items:
+            name = os.path.basename(path)
+            if boxes and frame_key(name) in self.hand_boxes:
+                file, x, y = self.hand_boxes[frame_key(name)]
+                with Image.open(file) as crop, Image.open(path) as im:
+                    extra.setdefault(path, []).append((n + 1, x / im.width, y / im.height, min((x + crop.width) / im.width, 1.), min((y + crop.height) / im.height, 1.)))
+                hands.add(name)
+        m = self.memory
+        self.args['_distill'] = dict(
+            inst_class=torch.tensor(classes + [nc, nc + 1], device='cuda'), targets=torch.cat([torch.stack(targets), torch.zeros(2, len(targets[0]))]).cuda(),
+            rays=F.normalize(torch.cat([torch.from_numpy(m.rays[c]) for c in sorted(m.means)]).float(), dim=1).cuda(),
+            ray_class=torch.tensor(sum(([c] * len(m.rays[c]) for c in sorted(m.means)), []), device='cuda'), hands=hands,
+            head=self.head_file(self.weights), previous_head=self.head_file(self.previous))
+        logging.info(f'task {self.t + 1}: {n} boxes with a teacher feature, hands known in {len(hands)} of {len(items)} frames')
+        return items, extra, [str(i) for i in range(n + 2)]
 
     def pseudo_labels(self):
         """confident boxes of the previous detector that overlap no label; they have no class"""
@@ -610,7 +827,10 @@ class ConeNative(Plain):
             if not boxes:
                 continue
             if len(p):
-                p = p[box_iou(p[:, 1:5], np.array([b[1:] for b in boxes])).max(1) < .5]
+                g = np.array([b[1:] for b in boxes])
+                p = p[box_iou(p[:, 1:5], g).max(1) < .5]
+                if len(p) and self.args['pseudo_overlap'] < 1:    # a piece of a labelled object, or a box around one, is no new object
+                    p = p[smaller_share(p[:, 1:5], g).max(1) < self.args['pseudo_overlap']]
             out[path] = [(self.unknown, *r[1:5]) for r in p]
         logging.info(f'task {self.t + 1}: {sum(map(len, out.values()))} pseudo-labels')
         return out
@@ -621,6 +841,22 @@ class ConeNative(Plain):
     def remember(self):
         """moves the stored cones to the new detector, then writes the classes of the task"""
         rng = np.random.default_rng(self.t)
+        if self.args['distill']:                                  # the cones are the teacher's and were written before training: only "how far is far"
+            net = self.network(self.weights)
+            if self.args['reader']:                               # the last step to the teacher's space, fitted on sums over all boxes so far
+                seen = [x for x in self.train_items if x[1]]
+                u = distill.features(net, self.head(net), [(p, np.array([v[1:] for v in b])) for p, b in seen], self.args['image_size'], reader='inner')
+                sums = self.memory.__dict__.setdefault('reader_sums', distill.Reader(self.args['reader']))
+                sums.add(u, torch.cat([self.table[frame_key(p)] for p, _ in seen]))
+                self.memory.reader = sums.fitted()
+            held = [x for x in ((p, [v for v in b if v[0] in self.memory.means]) for p, b in self.held_out) if x[1]]
+            if held:
+                h = distill.features(net, self.head(net), [(p, np.array([v[1:] for v in b])) for p, b in held], self.args['image_size'], reader=self.memory.__dict__.get('reader'))
+                self.memory.far = {**self.memory.__dict__.get('far', {}), **far(self.memory, h, np.array([v[0] for _, b in held for v in b]))}
+                p = self.memory.probabilities(h, sorted(self.memory.means))['fused']
+                y = np.array([sorted(self.memory.means).index(v[0]) for _, b in held for v in b])
+                logging.info(f'task {self.t + 1}: the student names {100 * (p.argmax(1) == y).mean():.1f} % of the held-out boxes of the task among {len(self.memory.means)} classes')
+            return
         items = [x for x in self.train_items if x[1]]
         if self.args['stream'] and self.args['stream_buffer']:    # only the frames still in the buffer at the end of the task exist
             items = sorted(items, key=lambda x: record_key(x[0]))
@@ -644,15 +880,25 @@ class ConeNative(Plain):
                     m = [torch.cat([tensor_features(n, x.cuda().float() / 255, g.cuda()).cpu() for x, g in zip(self.made[0].split(64), regions.split(64))]) for n in nets]
                 share = self.args['made_share']
                 weight = torch.cat([torch.full((len(new),), (1 - share) / len(new)), torch.full((len(m[0]),), share / len(m[0]))]).double()
+                groups = torch.cat([torch.full((len(new),), -1), (torch.arange(len(m[0])) // regions.shape[1]) % 2])   # made images in two halves
                 new, old = torch.cat([new, m[0].double()]), torch.cat([old, m[1].double()])
             for d in ([new.shape[1]] if self.args['joint_map'] else [d for d in self.dims(nets[0]) for _ in range(2)]):
-                A, b = linear(old[:, at:at + d], new[:, at:at + d], weight)
+                if self.args['map_choice'] and self.made is not None:
+                    (A, b), way, tried = chosen_map(old[:, at:at + d], new[:, at:at + d], weight, groups)
+                    logging.info(f'task {self.t + 1}: map fitted by {way}; error on left-out made images {dict(zip(map(str, WAYS), np.round(tried, 3).tolist()))}')
+                else:
+                    A, b = linear(old[:, at:at + d], new[:, at:at + d], weight)
                 error.append(float(((old[:, at:at + d] @ A + b - new[:, at:at + d]).pow(2).mean(0) / new[:, at:at + d].var(0).clamp(min=1e-8)).mean()))
                 parts.append((A, b))
                 at += d
             self.memory.move(torch.block_diag(*[A for A, _ in parts]), torch.cat([b for _, b in parts]))
             logging.info(f'task {self.t + 1}: cones of {len(self.memory.means)} classes moved; error of the map per layer {np.round(error, 3).tolist()}')
         self.memory.write(f[0][torch.from_numpy(labels >= 0)], labels[labels >= 0])
+        held = [(p, [v for v in b if v[0] in self.memory.means]) for p, b in self.held_out]
+        held = [x for x in held if x[1]]
+        if held:                                                  # frames of the task's recordings that were not trained on: one number per class
+            h = box_features(nets[:1], [(p, np.array([v[1:] for v in b])) for p, b in held], self.args['image_size'])[0]
+            self.memory.far = {**self.memory.__dict__.get('far', {}), **far(self.memory, h, np.array([v[0] for _, b in held for v in b]))}
         logging.info(f'task {self.t + 1}: {int((labels >= 0).sum())} boxes of {len(items)} images written, {len(self.memory.means)} classes in the cones')
 
     @staticmethod
@@ -665,11 +911,15 @@ class ConeNative(Plain):
         return [store[i] for i in LAYERS]
 
     def eval_task(self):
-        seen, test = self.data.seen(self.t), self.data.test
+        seen, test = [c for c in self.data.seen(self.t) if c in self.memory.means], self.data.test   # all of them, unless the data were cut for a test
         found = predict(self.model, test, self.args)
-        f = box_features([self.network(self.weights)], [(path, p[:, 1:5]) for (path, _), p in zip(test, found)], self.args['image_size'])[0]
+        net, items = self.network(self.weights), [(path, p[:, 1:5]) for (path, _), p in zip(test, found)]
+        f = distill.features(net, self.head(net), items, self.args['image_size'], reader=self.memory.__dict__.get('reader')) if self.args['distill'] else box_features([net], items, self.args['image_size'])[0]
         p = self.memory.probabilities(f, seen)
         out = {k: self.score(name_boxes(found, v, seen)) for k, v in p.items()}
+        if len(f):                                                # the same names with the belief of each stream (yolo/distill.py)
+            out['fused_bayes'] = self.score(name_boxes(found, distill.along_streams([path for path, _ in test], found, p['fused'], F.normalize(f.float(), dim=1)), seen))
+            logging.info(f'task {self.t + 1}: fused {out["fused"]["mAP50"]:.2f}, with the belief of the stream {out["fused_bayes"]["mAP50"]:.2f}')
         for temperature in self.args['reject']:                  # the same readout with "none of these" (see known)
             out[f'known_T{temperature:g}'] = self.score(name_boxes(found, p['fused'] * known(self.memory, f, seen, temperature)[:, None], seen))
         objects = [np.c_[np.zeros(len(g)), g[:, 1:]] for g in (g[np.isin(g[:, 0], seen)] for g in self.data.ground_truth)]

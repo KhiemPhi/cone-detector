@@ -1,0 +1,34 @@
+{
+    "prefix": "heldout_stream_control",
+    "dataset": "instrument28",
+    "data_path": "data/yolo_protocols/instrument28_inc7_heldout",
+    "split": "inc7",
+    "seed": [
+        0
+    ],
+    "init": "yolo26n-cls.pt",
+    "epochs": 12,
+    "batch_size": 32,
+    "image_size": 640,
+    "num_workers": 6,
+    "method": "cone_native",
+    "pseudo_label_threshold": 0.5,
+    "train": {
+        "optimizer": "AdamW",
+        "lr0": 0.002,
+        "momentum": 0.9,
+        "warmup_bias_lr": 0.0,
+        "degrees": 180,
+        "flipud": 0.5
+    },
+    "made_per_class": 4,
+    "made_steps": 200,
+    "made_batch": 16,
+    "made_weight": 1.0,
+    "made_share": 0.3,
+    "joint_map": true,
+    "anchor_weight": 5.0,
+    "stream": true,
+    "stream_updates": 12,
+    "stream_buffer": 0
+}

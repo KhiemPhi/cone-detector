@@ -1,0 +1,31 @@
+{
+    "prefix": "smoke_plain",
+    "dataset": "gc6d",
+    "data_path": "data/yolo_protocols/gc6d_inc10",
+    "split": "inc10",
+    "seed": [
+        0
+    ],
+    "init": "yolo26n-cls.pt",
+    "epochs": 2,
+    "batch_size": 32,
+    "image_size": 640,
+    "num_workers": 6,
+    "method": "cone_native",
+    "pseudo_label_threshold": 0.5,
+    "train": {
+        "optimizer": "AdamW",
+        "lr0": 0.002,
+        "momentum": 0.9,
+        "warmup_bias_lr": 0.0
+    },
+    "made_per_class": 4,
+    "made_steps": 20,
+    "made_batch": 16,
+    "made_weight": 1.0,
+    "made_share": 0.3,
+    "joint_map": true,
+    "anchor_weight": 5.0,
+    "cone_head": false,
+    "memory_images": 300
+}

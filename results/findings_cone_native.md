@@ -134,3 +134,33 @@ epochs by 3 points, but task 2 is 4-11 points below the other runs: more steps o
 - Unseen backgrounds are the largest remaining loss (section 3).
 - Unknown objects in the test images are named as known ones early in the stream; there is no "none of these" answer yet.
 - Whether pre-training may use unlabelled images beyond the current task is undecided; runs that do are yardsticks only.
+
+## The cone head with grid cones (26-27 December 2026)
+
+Scripts: `cell_cache.py` (what each saved detector sees in a box), `cell_stream.py` (the head replayed over the stream), `cell_test.py` (real
+test set, the detector's own boxes). The head is trained beside the finished detectors of a stream, task by task, on the current task's images only.
+
+**Head**: reads the 7 x 7 backbone grid of a box (layers 4, 6, 8) with learned weights per cell, 128 numbers, 0.90 M weights. A head that reads the
+detector's prediction points does not work beside a class-agnostic detector (14 % naming against 58.7 % for the box average).
+**Grid cones**: per class up to 24 average 7 x 7 grids, never single boxes, compressed to 512 numbers on shared directions, moved by one linear
+map per cell. They give imagined old boxes for the head's training and, seen by the old and new detector, extra pairs for the map that moves the cones.
+
+Final test mAP50 (after all tasks; one run unless noted):
+
+| | average of 4 | CORe50 | GC6D | lab | surgery |
+|---|---|---|---|---|---|
+| cone-native before | 63.1 | 76.4 (3 detector seeds) | 39.9 | 95.2 | 41.1 |
+| head without grid cones | - | 76.3 (3) | 46.7 | 72.5 | 38.3 |
+| head + grid cones | 67.3 | 79.3 +- 0.3 (3) | 48.3 | 96.5 | 45.1 |
+
+- GC6D: head's cones alone; without the imagined pairs in the map 47.6 and 47.3 (two head seeds, one detector). The other three: head and box
+  average together. Images outside the test set made this choice. After tasks 1, 3, 5, 8: 28.4, 30.4, 37.5, 45.3 (YOLO-IOD 39.2, 42.9, 33.5, 43.9, 46.3 at the end).
+- The imagined pairs matter when a task is small: lab validation, head alone 67.5 -> 96.4.
+- GC6D was graded several times on the test set while the method was developed; settings were chosen on held-out scenes. New detector seeds are still needed.
+
+Did not help: predicting the next view, with or without the camera motion (60.4-60.7 against 60.7 % naming; `future=`); note that the dataset's
+`cam_*_w2c` is camera -> room. Longer training; stronger rehearsal of look-alikes. Reading at 960 pixels gives +5 points of naming but would lift any
+method, so it is not used.
+
+Where AP is lost (test set, diagnosis only): GC6D 45.6, with right names 79.8; surgery 45.1, with right names 96.6 (99 % of the tools are found).
+Surgery, naming on the last quarter of the training clips: stream 67.5, head trained on all tasks at once 73, DINOv2-L 84.1.

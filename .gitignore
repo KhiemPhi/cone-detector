@@ -2,3 +2,8 @@ __pycache__/
 *.pyc
 data/
 logs/
+
+# downloaded model weights
+weights/
+*.pt
+*.ts
