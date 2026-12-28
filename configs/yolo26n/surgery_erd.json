@@ -1,0 +1,10 @@
+{
+ "python": "~/venvs/mmdet3/bin/python",
+ "script": "baselines/erd_protocol.py",
+ "args": [
+  "--dataset",
+  "instrument28",
+  "--split",
+  "inc7_timesplit"
+ ]
+}

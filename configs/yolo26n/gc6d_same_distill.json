@@ -1,0 +1,23 @@
+{
+    "prefix": "same_distill2_w25",
+    "dataset": "gc6d",
+    "data_path": "data/yolo_protocols/gc6d_inc10",
+    "split": "inc10",
+    "seed": [
+        0
+    ],
+    "init": "yolo26n-cls.pt",
+    "epochs": 30,
+    "batch_size": 32,
+    "image_size": 640,
+    "num_workers": 6,
+    "method": "distill",
+    "train": {
+        "optimizer": "AdamW",
+        "lr0": 0.002,
+        "momentum": 0.9,
+        "warmup_bias_lr": 0.0
+    },
+    "pseudo_label_threshold": 0.5,
+    "distill_weight": 25
+}

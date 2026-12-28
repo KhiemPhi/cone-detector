@@ -58,6 +58,8 @@ def run(args):
 
 if __name__ == '__main__':
     settings = load_settings()
+    if settings.get('train'):
+        raise SystemExit("this entry point ignores 'train' (optimizer, learning rate): use main_finetune.py, main_same_size.py or main_cone_native.py")
     os.environ['CUDA_VISIBLE_DEVICES'] = str(settings['device'])   # before torch is imported
     for s in settings['seed']:
         run(dict(settings, current_seed=s))

@@ -1,0 +1,22 @@
+{
+    "prefix": "same_distill2",
+    "dataset": "lab",
+    "data_path": "data/yolo_protocols/lab_inc7",
+    "split": "inc7",
+    "seed": [
+        0
+    ],
+    "init": "yolo26n-cls.pt",
+    "epochs": 30,
+    "batch_size": 32,
+    "image_size": 640,
+    "num_workers": 6,
+    "method": "distill",
+    "train": {
+        "optimizer": "AdamW",
+        "lr0": 0.002,
+        "momentum": 0.9,
+        "warmup_bias_lr": 0.0
+    },
+    "pseudo_label_threshold": 0.5
+}

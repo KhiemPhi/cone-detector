@@ -1,0 +1,161 @@
+% First draft, 27 December 2026. \todo marks numbers or claims that still need a run or a check.
+\documentclass[letterpaper,10pt,conference]{IEEEtran}
+\usepackage{amsmath,amssymb,booktabs,graphicx,xcolor,url}
+\newcommand{\todo}[1]{\textcolor{red}{[#1]}}
+\title{Moving Grid Cones: Continual Object Detection on a Robot\\Without Storing Images}
+\author{\todo{authors}}
+\begin{document}
+\maketitle
+
+\begin{abstract}
+A robot that meets new objects should learn to detect them without forgetting the old ones, on a small computer and, where privacy or memory
+matters, without keeping images. Detectors that manage this today either store part of the old images or are large. We present a detector with
+3.4\,M weights in which nothing is frozen and no image or single object is stored. Every class is kept as a small set of \emph{cones}: average
+directions in the detector's own features. When the detector changes, the cones are moved along by a linear map. We add \emph{grid cones},
+averages of the whole feature grid inside a box. They let the robot imagine old objects as both the old and the new detector would see them, which
+gives a classification head something to rehearse on, and gives the map enough examples when a task has only a hundred images. On four datasets
+(CORe50, GraspClutter6D, a laboratory and surgical instruments) the mean final mAP50 is 66.5, against 62.9 without the head and grid cones. On
+GraspClutter6D (200 classes, 10 tasks) it ends at 48.1, against 46.3 for the best published method we ran that stores no images, which has about 30 times the weights.
+\todo{robot demo: speed and result}
+\end{abstract}
+
+\section{Introduction}
+Robots in homes, laboratories and hospitals meet objects that were not in their training set. Fine-tuning on the new objects is quick, but erases
+the old ones: on GraspClutter6D a small detector fine-tuned over ten tasks keeps an mAP50 of 19.4, on our laboratory data 2.5.
+Storing images avoids this, at the cost of memory and, in a hospital or a home, of privacy.
+
+We ask how far a \emph{small} detector can go when it stores \emph{no} image and freezes \emph{nothing}. Our starting point is that a detector has two
+jobs. Finding objects forgets little: after ten tasks our detector still finds 92\,\% of the objects of GraspClutter6D. Naming them is where the loss is: with
+correct names the same boxes would score 79.8 instead of 45.6. We therefore train one class-agnostic detector over all tasks and keep the names in a
+separate memory of cones over its features.
+
+Our contributions:
+\begin{itemize}
+\item \textbf{Grid cones}, a class memory of average feature grids that moves with the detector. It supplies imagined old objects for rehearsal and
+      for fitting the map that moves the memory. No image and no single object is stored.
+\item \textbf{A head that reads inside the box.} It learns which cells of a box belong to the object, at 0.9\,M weights.
+\item \textbf{An analysis of where a small one-stage detector loses accuracy.} It extends the finding of~\cite{repre} for two-stage detectors, that localisation forgets little, to a detector of 2.5\,M weights, and measures what correct names would be worth on each dataset.
+\item \textbf{A comparison on four robot datasets} with accuracy, weights, memory and training time, including same-size baselines.
+\end{itemize}
+
+\section{Related work}
+\textbf{Moving class prototypes.} That stored class means drift when the network is trained on, and can be corrected, is known from image
+classification. SDC~\todo{cite} estimates the drift from new data; ADC~\cite{adc} perturbs new images towards old prototypes; LDC~\cite{ldc} learns a projector from the old to the
+new feature space. We use the same principle for our map and do not claim it. What we add is (i) a memory over the spatial grid of a detected box, and (ii) its use to
+create the training pairs of the map itself, without which the map fails on small tasks (Sec.~\ref{sec:ablation}).
+
+\textbf{Incremental detection without images.} NSGP-RePRE~\cite{repre} is the closest work. It also observes that the box regressor of a detector forgets little and the
+classifier much, and it also stores averaged region features, one coarse and several fine-grained per class, and replays them to the classification branch of a two-stage detector.
+The difference is what happens when the features change. NSGP-RePRE projects the gradients of backbone and neck so that the features of earlier tasks stay where the prototypes are.
+We put no such restriction on the features and move the memory instead. In addition, we add the variation of today's boxes to the averages, which gives imagined objects as seen by the old \emph{and} the new
+detector, and use these pairs to fit the map that moves the memory.
+ERD~\cite{erd} distils responses, YOLO-IOD~\cite{yoloiod} builds on a pretrained YOLO-World, MD-DETR~\cite{mddetr} adds a retrieved memory to a pretrained detection transformer.
+
+\textbf{With stored images.} CL-DETR~\cite{cldetr} keeps 10\,\% of the images; ABR~\cite{abr} replays stored boxes.
+
+\textbf{Continual detection on robots.} TiROD~\cite{tirod} is a dataset and benchmark from a small mobile robot, with the NanoDet detector. Latent distillation~\cite{latent} reduces the cost of training such a detector on edge devices. For indoor drones, \cite{drone} compares replay strategies on YOLOv11-nano with 5--10\,\% of the images stored; we store none. DuET~\cite{duet} merges models by task arithmetic for new classes and new domains.
+
+\section{Method}
+\subsection{Detector and cones}
+At task $t$ the detector $f_t$ (YOLO26n, one class ``object'') continues from $f_{t-1}$ on the images of the task. Confident boxes of $f_{t-1}$ are added as labels, so
+that old objects are not trained as background. Linear readers of the present features must reproduce the ImageNet features (the anchor); the features themselves stay free to move.
+For a class $c$ we store the mean $\mu_c$, $K{=}8$ rays $r_{c,k}$ (k-means centres) and one scatter matrix $S$ shared by all classes, all in the feature space of the current
+detector. A box is named by the sum of two standardised scores: a linear discriminant on $\mu_c$, and on the nearest ray.
+
+\subsection{A head on the box grid}
+Let $x\in\mathbb{R}^{C\times7\times7}$ be the backbone features inside a box (three layers, $C{=}512$). The head $h_t$ gives each cell a weight,
+$h_t(x)=\mathrm{MLP}\big[\operatorname{mean}x,\ \max x,\ \textstyle\sum_j a_j(x)\,\phi(x_j)\big]\in\mathbb{R}^{128}$ with $\sum_j a_j=1$, so that cells of a neighbour in the same box can be ignored. It is
+trained beside the detector, which does not receive its gradient.
+
+\subsection{Grid cones}
+For each class we store up to $P{=}24$ average grids $G_{c,p}$ (k-means centres of its boxes), compressed to 512 numbers each on directions shared by all classes. After the
+detector changed, a linear map per cell, fitted on the images of the current task seen by $f_{t-1}$ and $f_t$, gives the moved grids $G'_{c,p}$.
+An \emph{imagined} old object is an old average plus the deviation of a real box $x$ of today from its own average $\bar G(x)$:
+\begin{equation}
+z_{\text{old}}=G_{c,p}+x^{(t-1)}-\bar G^{(t-1)}(x),\quad z_{\text{new}}=G'_{c,p}+x^{(t)}-\bar G^{(t)}(x).
+\end{equation}
+Half of the imagined objects are partly covered by another one. They are used twice.
+
+\textbf{Rehearsal.} $h_t$ is trained to classify today's boxes and $z_{\text{new}}$, and to keep its output,
+$h_t(z_{\text{new}})\approx h_{t-1}(z_{\text{old}})$ and $h_t(x^{(t)})\approx h_{t-1}(x^{(t-1)})$.
+
+\textbf{Moving the cones.} The map $A_t$ from old to new cone features is fitted by ridge regression on the pairs of today's boxes and on the pairs
+$(z_{\text{old}},z_{\text{new}})$, each with half of the weight. Then $\mu_c\!\leftarrow\!\mu_cA_t{+}b_t$, likewise the rays, and $S\!\leftarrow\!A_t^\top SA_t$.
+
+\section{Experiments}
+\subsection{Protocol}
+\begin{table}[t]\centering\caption{Datasets.}\label{tab:data}\footnotesize
+\begin{tabular}{lrrrr}\toprule & classes & tasks & train/task & test\\\midrule
+CORe50 & 50 & 10 & 1080 & 2250\\ GraspClutter6D & 200 & 10 & 3744 & 2600\\ Laboratory & 14 & 7 & 96--177 & 409\\ Surgical instruments & 28 & 7 & 446--657 & 1732\\\bottomrule
+\end{tabular}\end{table}
+Each dataset is split into tasks of new classes (Table~\ref{tab:data}); the last two tasks of CORe50 and GraspClutter6D bring new recordings of known classes. We report mAP50 on the full test
+set over all classes seen, after the last task. \textbf{Choice of settings.} The head and the grid cones were designed on held-out scenes of GraspClutter6D and on validation images of the laboratory data, then used
+unchanged on CORe50 and the surgical data. The test set of GraspClutter6D was graded several times during development. Some settings of the underlying detector were chosen on the CORe50 test set. \todo{new detector seeds}
+
+\textbf{Same-size baselines.} All use YOLO26n, our optimiser, epochs and batch size. \emph{Distillation} matches the class scores and boxes of the previous detector at every point, with its confident
+detections as extra labels and no background loss for old classes; its strength was chosen on held-out laboratory images. \emph{Replay} keeps 1\,\% or 10\,\% of the images, balanced over the classes, and repeats
+them to about half of every epoch; the previous detector labels old objects in the new images. When new images contain no old objects, as in the laboratory, the previous detector has nothing to say about them
+(mean top score 0.06), and distillation cannot protect the old classes.
+
+\subsection{Main result}
+\begin{table*}[t]\centering\caption{Final mAP50 after all tasks. \todo{same-size baselines and seeds are running}}\label{tab:main}
+\begin{tabular}{lccccccc}\toprule
+ & mean of 4 & CORe50 & GC6D & Laboratory & Surgical & weights (M) & stores images\\\midrule
+YOLO26n, all tasks at once & 72.0 & 70.6 & 67.3 & 97.4 & 52.9 & 2.5 & all\\
+Crop classifier, frozen ViT & 70.9 & 79.1 & 44.8 & 98.6 & 61.2 & \todo{} & no\\
+CL-DETR & 54.1 & 75.0 & 73.6 & 49.5 & 18.2 & $\sim$40 & 10\,\%\\\midrule
+YOLO-IOD & 37.6 & 69.2 & 46.3 & 23.0 & 12.0 & $\sim$110 & no\\
+ERD & 34.5 & 44.6 & 44.8 & 29.4 & 19.0 & $\sim$32 & no\\
+MD-DETR & 15.4 & 13.0 & 17.3 & 25.0 & 6.2 & 65.8 & no\\
+YOLO26n, fine-tuning & 7.0 & 5.4 & 19.4 & 2.5 & 0.7 & 2.5 & no\\
+YOLO26n, distillation & \todo{} & 5.0 & \todo{} & 2.3 & 2.7 & 2.5 & no\\
+YOLO26n, replay 1\,\% & \todo{} & 38.1 & \todo{} & 27.3 & 13.0 & 2.5 & 1\,\%\\
+YOLO26n, replay 10\,\% & 48.4 & 59.3 & 53.6 & 49.9 & 30.9 & 2.5 & 10\,\%\\\midrule
+Ours, cones only & 62.9 & 76.3 & 39.9 & 93.1 & 42.2 & 2.5 & no\\
+Ours & \textbf{66.5} & $79.2\pm0.1$ & 48.1 & $93.5\pm2.6$ & $45.1\pm1.1$ & 3.4 & no\\\bottomrule
+\end{tabular}\end{table*}
+Table~\ref{tab:main} gives the main result. Our rows are means over detectors trained from different seeds: three on CORe50 and the laboratory data, two on the surgical data \todo{third seed}, one on GraspClutter6D; $\pm$ is the standard deviation. The other methods are one run each. YOLO-IOD uses the same training settings on all datasets and was not tuned for one as small as the laboratory data. Among the methods without stored images ours is the best published-size
+comparison on CORe50 and GraspClutter6D. Three methods are better on some data: CL-DETR and the same-size detector with replay on GraspClutter6D, both with a tenth of the images stored (73.6 and 53.6 against 48.1), and the crop classifier on the surgical
+instruments, with a second, large network.
+
+\subsection{One stream over four datasets}
+\begin{table}[t]\centering\caption{One detector learns laboratory, CORe50, GraspClutter6D and surgical data in this order (278 classes, 4 tasks). Final mAP50 per dataset. \todo{other rows are running; ours trains 12 epochs per later task, the others 30}}\label{tab:stream}\footnotesize
+\begin{tabular}{lccccc}\toprule & mean & Lab. & CORe50 & GC6D & Surg.\\\midrule
+Fine-tuning & \todo{} & \todo{} & \todo{} & \todo{} & \todo{}\\ Replay 10\,\% & \todo{} & \todo{} & \todo{} & \todo{} & \todo{}\\ All at once & \todo{} & \todo{} & \todo{} & \todo{} & \todo{}\\\midrule
+Ours & 36.1 & 88.1 & 13.9 & 28.6 & 13.9\\\bottomrule
+\end{tabular}\end{table}
+In this stream our method keeps the laboratory classes (88.1) but loses most of CORe50 while it learns GraspClutter6D: 44.0 after the second task, 20.1 after the third, 13.9 at the end.
+
+\subsection{Over time}
+On GraspClutter6D we are behind YOLO-IOD after tasks 1 and 3 (28.2 and 30.4 against 39.2 and 42.9), and ahead after tasks 5, 8 and 10 (37.8, 45.1, 48.1 against 33.5, 43.9, 46.3). At the
+end our classes of tasks 1 and 2 score 34.7 and 32.3 against 21.9 and 16.6; its classes of tasks 7 and 8 score 67.4 and 65.6 against 61.6 and 57.2. We forget less; it learns the newest classes better. \todo{figure}
+
+\subsection{What each part adds}\label{sec:ablation}
+\begin{table}[t]\centering\caption{Final mAP50 with and without grid cones (same detectors, first seed).}\label{tab:abl}\footnotesize
+\begin{tabular}{lcccc}\toprule & CORe50 & GC6D & Lab. & Surg.\\\midrule
+cones on the box average & 76.4 & 39.9 & 95.2 & 41.1\\ + head, no grid cones & 76.3 & 46.7 & 72.5 & 38.3\\ + head + grid cones & \textbf{79.2} & \textbf{48.1} & \textbf{96.4} & \textbf{44.3}\\\bottomrule
+\end{tabular}\end{table}
+With thousands of boxes per task the head alone brings most of the gain. On the three smaller datasets it does not help, or does harm, unless the grid cones support it (Table~\ref{tab:abl}): on the laboratory
+validation images the head's cones score 67.5 when the map is fitted on today's boxes only, and 96.4 with imagined pairs. Over all seeds, head and grid cones together add 2.9 points on CORe50 and 2.9 on the surgical data; on the laboratory data
+they add 1.2, 0.2 and $-0.1$ for the three detectors, which is no clear gain.
+
+\subsection{Where accuracy is lost}
+On GraspClutter6D, replacing the names of our boxes by the true ones raises mAP50 from 45.6 to 79.8; perfect boxes with our names give 60.1. On the surgical instruments 99\,\% of the tools are found, and
+true names would give 96.6. There most errors are between tools of one family, and a head trained on all tasks at once is only about five points better at naming: the limit is what a small network
+sees, not forgetting.
+
+\subsection{Cost}
+\todo{memory of the final model per dataset; training time per task; frames per second on the robot computer}
+
+\subsection{Robot demonstration}
+\todo{setup, protocol, result}
+
+\section{Limitations}
+The head has been combined with detectors that were trained without it. Early tasks with many classes are learnt less well than by a large pretrained detector. Look-alike instruments remain hard.
+
+\section{Conclusion}
+Average patterns that move with the detector can stand in for stored images: they give a small detector something to rehearse on and enough examples to keep its own memory in place.
+
+\bibliographystyle{IEEEtran}
+\bibliography{refs}
+\end{document}

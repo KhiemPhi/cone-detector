@@ -13,8 +13,9 @@ if __name__ == '__main__':
         torch.cuda.set_per_process_memory_fraction(float(os.environ['MEMORY_GB']) * 2**30 / torch.cuda.get_device_properties(0).total_memory)
     from yolo import learners
     from yolo.cone_native import ConeNative
+    from yolo.grid_cones import GridConeNative
     from yolo.protocol_scores import step_scores
-    learners.LEARNERS['cone_native'] = ConeNative
+    learners.LEARNERS.update(cone_native=ConeNative, grid_cones=GridConeNative)
     learners.Plain.score = lambda self, predictions: step_scores(predictions, self.data, self.t)
     for s in settings['seed']:
         run(dict(settings, current_seed=s))

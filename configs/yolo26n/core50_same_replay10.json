@@ -1,0 +1,23 @@
+{
+    "prefix": "same_half10",
+    "dataset": "core50",
+    "data_path": "data/yolo_protocols/core50_inc10",
+    "split": "inc10",
+    "seed": [
+        0
+    ],
+    "init": "yolo26n-cls.pt",
+    "epochs": 30,
+    "batch_size": 32,
+    "image_size": 640,
+    "num_workers": 6,
+    "method": "replay",
+    "train": {
+        "optimizer": "AdamW",
+        "lr0": 0.002,
+        "momentum": 0.9,
+        "warmup_bias_lr": 0.0
+    },
+    "replay_share": 0.1,
+    "pseudo_label_threshold": 0.5
+}

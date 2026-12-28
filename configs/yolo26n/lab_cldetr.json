@@ -1,0 +1,10 @@
+{
+ "python": "~/venvs/mddetr/bin/python",
+ "script": "baselines/cldetr_protocol.py",
+ "args": [
+  "--dataset",
+  "lab",
+  "--split",
+  "inc7"
+ ]
+}
